@@ -17,6 +17,8 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let recorder: Recorder
     private(set) var status: NSStatusItem?
     private(set) var main: MainWindow?
+    private var preparation: Timer?
+    private var preparedWindow: MainWindow?
     private let menu = NSMenu()
     private let overview = NSMenuItem()
     private let io = NSMenuItem()
@@ -26,10 +28,11 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         configure()
-        recorder.start()
-        if !recorder.defaults.bool(forKey: "seenWindow") {
-            recorder.defaults.set(true, forKey: "seenWindow")
-            openWindow()
+        recorder.start {
+            if !self.recorder.defaults.bool(forKey: "seenWindow") {
+                self.recorder.defaults.set(true, forKey: "seenWindow")
+                self.openWindow()
+            }
         }
     }
     func configure() {
@@ -92,7 +95,7 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         let v = recorder.latest?.stats ?? Values()
         overview.title = recorder.failure != nil ? "数据库不可用，请检查设置" : "CPU \(v.text(.cpu))    内存 \(v.text(.memory))"
-        let duration = v.n(.awake)
+        let duration = v[.sampleSpan] ?? v.n(.awake)
         if duration > 0, let r = v[.read], let w = v[.write] {
             io.title = "读 \(Fmt.bytes(r/duration))/s    写 \(Fmt.bytes(w/duration))/s"
         } else {
@@ -103,6 +106,30 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pauseItem.title = recorder.paused ? "继续记录" : "暂停记录"
         pauseItem.image = NSImage(
             systemSymbolName: recorder.paused ? "play.circle" : "pause.circle", accessibilityDescription: nil)
+    }
+    // Only prepare AppKit controls when the pointer rests on a window command.
+    // No launch-time hidden window, report query or additional monitoring timer.
+    func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
+        preparation?.invalidate()
+        guard main == nil, preparedWindow == nil, let action = item?.action,
+            [#selector(openWindow), #selector(settings), #selector(showDisks), #selector(showReplay), #selector(showEvents)]
+                .contains(action)
+        else { return }
+        let timer = Timer(fire: Date().addingTimeInterval(0.08), interval: 0, repeats: false) { [weak self] _ in
+            guard let self, self.main == nil else { return }
+            self.preparedWindow = MainWindow(recorder: self.recorder, initial: nil)
+        }
+        preparation = timer
+        RunLoop.main.add(timer, forMode: .eventTracking)
+    }
+    func menuDidClose(_ menu: NSMenu) {
+        preparation?.invalidate()
+        preparation = nil
+        // AppKit may deliver the selected action just after closing the menu.
+        guard let preparedWindow else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self, weak preparedWindow] in
+            if self?.preparedWindow === preparedWindow { self?.preparedWindow = nil }
+        }
     }
     private func changed() {
         let warning = recorder.warning != nil || recorder.failure != nil
@@ -116,32 +143,34 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
         status?.button?.contentTintColor = warning ? .systemRed : nil
         main?.update()
     }
-    @objc func openWindow() {
-        if main == nil { main = MainWindow(recorder: recorder) }
+    @objc func openWindow() { present() }
+    private func present(_ section: Section? = nil) {
+        preparation?.invalidate()
         if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
+        if let main {
+            if let section {
+                main.navigate(section)
+            } else if main.window?.isVisible != true {
+                main.dashboard.reload()
+            }
+        } else if let preparedWindow {
+            main = preparedWindow
+            self.preparedWindow = nil
+            preparedWindow.navigate(section ?? .overview)
+        } else {
+            main = MainWindow(recorder: recorder, initial: section ?? .overview)
+        }
+        main?.sidebar.status(recorder)
         main?.window?.deminiaturize(nil)
         main?.showWindow(nil)
-        main?.window?.makeKeyAndOrderFront(nil)
-        main?.sidebar.status(recorder)
-        main?.dashboard.reload()
     }
-    @objc private func settings() {
-        openWindow()
-        main?.navigate(.settings)
-    }
+    @objc private func settings() { present(.settings) }
     @objc private func showEvents() {
         recorder.acknowledge()
-        openWindow()
-        main?.navigate(.events)
+        present(.events)
     }
-    @objc private func showDisks() {
-        openWindow()
-        main?.navigate(.disks)
-    }
-    @objc private func showReplay() {
-        openWindow()
-        main?.navigate(.replay)
-    }
+    @objc private func showDisks() { present(.disks) }
+    @objc private func showReplay() { present(.replay) }
     @objc private func pause() { recorder.togglePause() }
     @objc private func quit() { NSApp.terminate(nil) }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

@@ -23,31 +23,45 @@ bool MDReadHealth(uint32_t device, MDHealth *out) {
     IOObjectRetain(service);
     while (service) {
         CFTypeRef prop = IORegistryEntryCreateCFProperty(service, CFSTR("NVMe SMART Capable"), NULL, 0);
-        if (prop) {
+        if (prop && CFEqual(prop, kCFBooleanTrue)) {
             CFRelease(prop);
             break;
         }
+        if (prop) CFRelease(prop);
         io_registry_entry_t parent = 0;
         IORegistryEntryGetParentEntry(service, kIOServicePlane, &parent);
         IOObjectRelease(service);
         service = parent;
     }
-    if (!service) return false;
+    if (!service) { out->stage = 1; return false; }
     IOCFPlugInInterface **plugin = NULL;
     SInt32 score = 0;
     IOReturn status = IOCreatePlugInInterfaceForService(service, kIONVMeSMARTUserClientTypeID,
                                                         kIOCFPlugInInterfaceID, &plugin, &score);
     IOObjectRelease(service);
-    if (status != kIOReturnSuccess || !plugin) return false;
+    if (status != kIOReturnSuccess || !plugin) {
+        out->stage = 2;
+        out->status = status;
+        if (plugin) IODestroyPlugInInterface(plugin);
+        return false;
+    }
     IONVMeSMARTInterface **api = NULL;
     HRESULT result = (*plugin)->QueryInterface(plugin, CFUUIDGetUUIDBytes(kIONVMeSMARTInterfaceID), (void **)&api);
-    (*plugin)->Release(plugin);
-    if (result || !api) return false;
+    if (result || !api) {
+        out->stage = 3;
+        out->status = (uint32_t)result;
+        IODestroyPlugInInterface(plugin);
+        return false;
+    }
     NVMeSMARTData data = {0};
     status = (*api)->SMARTReadData(api, &data);
     (*api)->Release(api);
-    if (status != kIOReturnSuccess) return false;
+    // Stop the user client as well as releasing the COM interface.
+    IODestroyPlugInInterface(plugin);
+    if (status != kIOReturnSuccess) { out->stage = 4; out->status = status; return false; }
     *out = (MDHealth){
+        .hostReads = data.HOST_READ_COMMANDS[0], .hostWrites = data.HOST_WRITE_COMMANDS[0],
+        .busyMinutes = data.CONTROLLER_BUSY_TIME[0],
         .warning = data.CRITICAL_WARNING, .temperature = data.TEMPERATURE - 273,
         .spare = data.AVAILABLE_SPARE, .threshold = data.AVAILABLE_SPARE_THRESHOLD,
         .used = data.PERCENTAGE_USED, .read = data.DATA_UNITS_READ[0],
@@ -66,15 +80,23 @@ double MDBootTime(void) {
     return sysctlbyname("kern.boottime", &boot, &size, NULL, 0) ? 0 : boot.tv_sec;
 }
 
-MDSystem MDReadSystem(void) {
+MDSystem MDReadSystem(bool readCPU, bool readMemory) {
     MDSystem s = {0};
+    if (!readCPU && !readMemory) return s;
     mach_port_t host = mach_host_self();
     host_cpu_load_info_data_t cpu = {0};
     mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
-    if (host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&cpu, &count) == KERN_SUCCESS) {
-        s.busy = (uint64_t)cpu.cpu_ticks[CPU_STATE_USER] + cpu.cpu_ticks[CPU_STATE_SYSTEM] + cpu.cpu_ticks[CPU_STATE_NICE];
+    if (readCPU && host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&cpu, &count) == KERN_SUCCESS) {
+        s.user = cpu.cpu_ticks[CPU_STATE_USER];
+        s.kernel = cpu.cpu_ticks[CPU_STATE_SYSTEM];
+        s.nice = cpu.cpu_ticks[CPU_STATE_NICE];
+        s.busy = s.user + s.kernel + s.nice;
         s.idle = cpu.cpu_ticks[CPU_STATE_IDLE];
         s.hasCPU = true;
+    }
+    if (!readMemory) {
+        mach_port_deallocate(mach_task_self(), host);
+        return s;
     }
     vm_statistics64_data_t vm = {0};
     count = HOST_VM_INFO64_COUNT;
@@ -84,6 +106,16 @@ MDSystem MDReadSystem(void) {
         s.compressed = vm.compressor_page_count * page;
         uint64_t app = vm.internal_page_count > vm.purgeable_count ? vm.internal_page_count - vm.purgeable_count : 0;
         s.used = (app + vm.wire_count) * page + s.compressed;
+        s.wired = vm.wire_count * page;
+        s.internalBytes = vm.internal_page_count * page;
+        s.purgeable = vm.purgeable_count * page;
+        s.fileBacked = vm.external_page_count * page;
+        s.freeBytes = vm.free_count * page;
+        s.pageIn = vm.pageins * page;
+        s.pageOut = vm.pageouts * page;
+        s.faults = vm.faults;
+        s.compressedIn = vm.compressions * page;
+        s.compressedOut = vm.decompressions * page;
         s.swapIn = vm.swapins * page;
         s.swapOut = vm.swapouts * page;
     }
@@ -92,6 +124,7 @@ MDSystem MDReadSystem(void) {
     size_t size = sizeof swap;
     if (sysctlbyname("vm.swapusage", &swap, &size, NULL, 0) == 0) {
         s.swap = swap.xsu_used;
+        s.swapTotal = swap.xsu_total;
         s.hasSwap = true;
     }
     size = sizeof s.pressure;
@@ -150,42 +183,59 @@ MDThermal MDThermalRead(void) {
     };
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
         double value = readSensor(client, keys[i]);
-        if (value < 5 || value > 130) continue;
+        if (!(value >= 5 && value <= 130)) continue;
+        MDReading *reading = &thermal.readings[thermal.count++];
+        memcpy(reading->key, keys[i], 4);
+        reading->value = value;
         double *peak = keys[i][1] == 'g' || keys[i][1] == 'G' ? &thermal.gpu : &thermal.cpu;
         if (value > *peak) *peak = value;
     }
-    double fan = readSensor(client, "F0Ac");
-    if (fan > 0 && fan < 20000) thermal.fan = fan;
+    _Static_assert(sizeof(keys) / sizeof(keys[0]) + 4 <= 64, "thermal reading capacity");
+    for (int i = 0; i < 4; ++i) {
+        char key[] = "F0Ac";
+        key[1] += i;
+        double fan = readSensor(client, key);
+        if (!(fan > 0 && fan < 20000)) continue;
+        MDReading *reading = &thermal.readings[thermal.count++];
+        memcpy(reading->key, key, 4);
+        reading->value = fan;
+        if (fan > thermal.fan) thermal.fan = fan;
+    }
     IOServiceClose(client);
     return thermal;
 }
 
 int MDTasks(MDTask *buffer, int capacity) {
-    pid_t *pids = calloc(capacity, sizeof(pid_t));
-    if (!pids) return 0;
-    int n = proc_listallpids(pids, capacity * (int)sizeof(pid_t));
+    pid_t pids[8192];
+    int n = proc_listallpids(pids, sizeof pids);
+    if (n <= 0) return 0;
+    if (n > (int)(sizeof pids / sizeof pids[0])) n = (int)(sizeof pids / sizeof pids[0]);
+    if (n > capacity) return -n;
     mach_timebase_info_data_t timeBase;
     mach_timebase_info(&timeBase);
     int filled = 0;
-    for (int i = 0; i < n && i < capacity; ++i) {
+    for (int i = 0; i < n; ++i) {
         struct rusage_info_v2 usage = {0};
         if (proc_pid_rusage(pids[i], RUSAGE_INFO_V2, (rusage_info_t *)&usage)) continue;
         MDTask *row = &buffer[filled];
         row->pid = pids[i];
+        row->parent = 0;
         row->birth = usage.ri_proc_start_abstime;
         row->read = usage.ri_diskio_bytesread;
         row->written = usage.ri_diskio_byteswritten;
         row->memory = usage.ri_phys_footprint;
         row->cpuSeconds = (double)(usage.ri_user_time + usage.ri_system_time) * timeBase.numer / timeBase.denom / 1e9;
-        struct proc_bsdshortinfo info = {0};
-        if (proc_pidinfo(pids[i], PROC_PIDT_SHORTBSDINFO, 0, &info, sizeof info) == sizeof info) {
-            row->parent = info.pbsi_ppid;
+        // One lookup returns both the parent and the registered name.
+        struct proc_bsdinfo info = {0};
+        if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &info, sizeof info) == sizeof info) {
+            row->parent = info.pbi_ppid;
         }
         if (!pids[i]) strlcpy(row->name, "kernel_task", sizeof row->name);
-        else if (proc_name(pids[i], row->name, sizeof row->name) <= 0) continue;
+        else if (info.pbi_name[0] && !info.pbi_name[sizeof(info.pbi_name)-1]) {
+            strlcpy(row->name, info.pbi_name, sizeof row->name);
+        } else if (proc_name(pids[i], row->name, sizeof row->name) <= 0) continue;
         filled++;
     }
-    free(pids);
     return filled;
 }
 
@@ -235,6 +285,11 @@ int MDInterfaces(MDNetwork *buffer, int capacity) {
             if (strncmp(buffer[n].name, "en", 2) && strncmp(buffer[n].name, "pdp_ip", 6)) continue;
             buffer[n].down = header->ifm_data.ifi_ibytes;
             buffer[n].up = header->ifm_data.ifi_obytes;
+            buffer[n].packetsIn = header->ifm_data.ifi_ipackets;
+            buffer[n].packetsOut = header->ifm_data.ifi_opackets;
+            buffer[n].errorsIn = header->ifm_data.ifi_ierrors;
+            buffer[n].errorsOut = header->ifm_data.ifi_oerrors;
+            buffer[n].drops = header->ifm_data.ifi_iqdrops;
             n++;
         }
     }

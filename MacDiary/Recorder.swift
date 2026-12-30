@@ -17,6 +17,30 @@ final class Recorder {
     private let counter = ActivityCounter()
     private let connections = DeviceWatch()
     private let queue = DispatchQueue(label: "MacDiary.recorder", qos: .utility)
+    private let probes = DispatchQueue(label: "MacDiary.probes", qos: .utility)
+    // Cancellation remains observable until the main queue has delivered
+    // the result, even after SQL has finished on the background queue.
+    final class ReadRequest {
+        private let lock = NSLock()
+        private var cancelled = false
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+    }
+    enum ReadPurpose { case display, refresh, export, maintenance }
+    private let reports = DispatchQueue(label: "MacDiary.reports", qos: .userInitiated)
+    private let exports = DispatchQueue(label: "MacDiary.exports", qos: .utility)
+    private let summaries = DispatchQueue(label: "MacDiary.summaries", qos: .background)
+    private var backfillBefore: Date?
+    private var backfillMonthBefore: Date?
+    private var fillingCache = false
     private var store: DiaryStore?
     private var sensors = Sensors()
     private var alerts = Alerts()
@@ -24,7 +48,11 @@ final class Recorder {
     private var observers = [NSObjectProtocol]()
     private var sleeping = false
     private var locked = false
-    private var sampling = false
+    private var screenAsleep = false
+    private var sessionInactive = false
+    private var crashMonitor = CrashMonitor()
+    private var pendingSamples = 0
+    private var budgeting = false
     private var lastRollup = Date.distantPast
     private let testMode: Bool
     private let started = Date()
@@ -36,22 +64,29 @@ final class Recorder {
         machine = Preferences.identity(defaults)
     }
 
-    func start() {
+    func start(beforeSampling: (() -> Void)? = nil) {
         let folder = self.folder
         let custom = defaults.url(forKey: "storage") != nil
         let prefs = preferences
-        let name = Host.current().localizedName ?? "Mac"
         queue.async {
             do {
                 let store = try DiaryStore(folder: folder, create: !custom)
                 self.store = store
-                try store.register(self.machine, name: name)
-                try self.maintenance(store)
+                try store.register(self.machine, name: Host.current().localizedName ?? "Mac")
+            } catch { self.failed(error) }
+        }
+        // The first window only needs the open database. Do not put budget
+        // reconstruction, startup logs or hardware probes ahead of its read.
+        beforeSampling?()
+        queue.async {
+            guard let store = self.store else { return }
+            do {
+                self.budgeting = !prefs.budgets.isEmpty
                 try self.seed(store)
                 if prefs.enabled.contains(.events), !self.testMode {
                     try self.startupEvents(store)
                 }
-                DispatchQueue.main.async { self.changed?() }
+                self.maintenance(store)
             } catch { self.failed(error) }
         }
         guard !testMode else { return }
@@ -59,20 +94,60 @@ final class Recorder {
         resume()
     }
     private func seed(_ store: DiaryStore) throws {
-        let from = min(Period.week.interval().start, Period.month.interval().start)
-        var frames = [Frame]()
-        try store.visit(DateInterval(start: from, end: Date().addingTimeInterval(1)), machine: machine, useHours: true)
-        { row in
-            guard !row.drives.isEmpty else { return }
-            frames.append(Frame(machine: machine, date: row.date, stats: row.stats, drives: row.drives))
+        var frames: [Frame] = []
+        if budgeting {
+            let from = min(Period.week.interval().start, Period.month.interval().start)
+            let range = DateInterval(start: from, end: Date().addingTimeInterval(1))
+            frames = try store.report(range, machine: machine, section: .overview).rows
         }
         alerts = Alerts()
-        alerts.seed(frames)
+        alerts.seed(frames, lastLive: try store.lastLive(machine))
     }
-    private func maintenance(_ store: DiaryStore) throws {
-        guard !Calendar.current.isDateInToday(lastRollup) else { return }
-        try store.rollUp(machine: machine, before: Calendar.current.date(byAdding: .day, value: -30, to: Date())!)
+    private func maintenance(_ store: DiaryStore) {
+        if Calendar.current.isDateInToday(lastRollup) {
+            warmNextPeriod(store)
+            return
+        }
         lastRollup = Date()
+        backfillBefore = nil
+        backfillMonthBefore = nil
+        let before = Calendar.current.date(byAdding: .day, value: -30, to: lastRollup)!
+        queue.async { self.compactNextHour(store, before: before) }
+    }
+    private func compactNextHour(_ store: DiaryStore, before: Date) {
+        guard self.store === store else { return }
+        do {
+            if try store.rollUpHour(machine: machine, before: before) != nil {
+                queue.asyncAfter(deadline: .now() + 0.1) { self.compactNextHour(store, before: before) }
+            } else {
+                backfillBefore = Calendar.current.startOfDay(for: lastRollup)
+                backfillMonthBefore = Calendar.current.dateInterval(of: .month, for: lastRollup)?.start
+                warmNextPeriod(store)
+            }
+        } catch { failed(error) }
+    }
+    // Spread upgrades and days invalidated by retention over normal sample
+    // ticks. No new background timer, and never a full history scan on launch.
+    private func warmNextPeriod(_ store: DiaryStore) {
+        guard !fillingCache else { return }
+        let day = backfillBefore.flatMap { try? store.missingPeriod(.day, before: $0, machine: machine) }
+        let month = backfillMonthBefore.flatMap { try? store.missingPeriod(.month, before: $0, machine: machine) }
+        // Finish the most recent month as soon as its days are available,
+        // even when an older year still has missing days.
+        let buildMonth = month.map { (day?.end ?? .distantPast) <= $0.start } ?? false
+        backfillBefore = buildMonth ? day?.end : day?.start
+        backfillMonthBefore = buildMonth ? month?.start : month?.end
+        guard let interval = buildMonth ? month : day else { return }
+        fillingCache = true
+        read(
+            purpose: .maintenance,
+            { reader in
+                if buildMonth {
+                    try reader.prepareAppMonth(interval, machine: self.machine)
+                } else {
+                    _ = try reader.report(interval, machine: self.machine, section: .year)
+                }
+            }, then: { _ in self.queue.async { self.fillingCache = false } })
     }
     private func startupEvents(_ store: DiaryStore) throws {
         let boot = Int(MDBootTime())
@@ -102,12 +177,16 @@ final class Recorder {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main, using: handler))
         }
         observe(NSWorkspace.didActivateApplicationNotification) { [weak self] note in
-            self?.counter.switchApp(
-                note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, launch: false)
+            self?.counter.observe(
+                note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, change: .activated)
         }
         observe(NSWorkspace.didLaunchApplicationNotification) { [weak self] note in
-            self?.counter.switchApp(
-                note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, launch: true)
+            self?.counter.observe(
+                note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, change: .launched)
+        }
+        observe(NSWorkspace.didTerminateApplicationNotification) { [weak self] note in
+            self?.counter.observe(
+                note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, change: .terminated)
         }
         observe(NSWorkspace.willSleepNotification) { [weak self] _ in
             guard let self else { return }
@@ -126,17 +205,24 @@ final class Recorder {
         }
         observe(NSWorkspace.screensDidSleepNotification) { [weak self] _ in self?.screen(true) }
         observe(NSWorkspace.screensDidWakeNotification) { [weak self] _ in self?.screen(false) }
-        observe(NSWorkspace.sessionDidResignActiveNotification) { [weak self] _ in self?.screen(true) }
-        observe(NSWorkspace.sessionDidBecomeActiveNotification) { [weak self] _ in self?.screen(false) }
+        observe(NSWorkspace.sessionDidResignActiveNotification) { [weak self] _ in self?.screen(true, session: true) }
+        observe(NSWorkspace.sessionDidBecomeActiveNotification) { [weak self] _ in self?.screen(false, session: true) }
         observe(NSWorkspace.willPowerOffNotification) { [weak self] _ in self?.event("系统即将注销或关机") }
         observe(NSWorkspace.willUnmountNotification) { [weak self] _ in self?.connections.markUnmount() }
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
             observe(name) { [weak self] _ in self?.sample() }
         }
     }
-    private func screen(_ off: Bool) {
-        locked = off
-        counter.setAway(off || sleeping)
+    private func screen(_ off: Bool, session: Bool = false) {
+        if session {
+            sessionInactive = off
+            event(off ? "会话转为非活跃" : "会话恢复活跃")
+        } else {
+            screenAsleep = off
+            event(off ? "屏幕休眠" : "屏幕唤醒")
+        }
+        locked = screenAsleep || sessionInactive
+        counter.setAway(locked || sleeping)
     }
     private func event(_ title: String) {
         guard !paused, preferences.enabled.contains(.events) else { return }
@@ -149,7 +235,7 @@ final class Recorder {
             if preferences.notifications { notify(event) }
         }
         let frame = Frame(machine: machine, date: Date(), origin: .event, event: event)
-        queue.async {
+        afterSampling {
             do { try self.store?.save([frame]) } catch { self.failed(error) }
         }
     }
@@ -158,10 +244,24 @@ final class Recorder {
         changed?()
     }
     func update(_ prefs: Preferences) {
-        if !paused && !testMode { sample(force: true) }
+        let restart = !paused && !testMode && preferences.enabled != prefs.enabled
+        let reschedule = !paused && !testMode && preferences.samplingLevel != prefs.samplingLevel
+        if restart || reschedule { sample(force: true) }
         preferences = prefs
         preferences.save()
-        if !paused && !testMode { resume() }
+        afterSampling {
+            let wasBudgeting = self.budgeting
+            self.budgeting = !prefs.budgets.isEmpty
+            if !wasBudgeting, self.budgeting, let store = self.store {
+                do { try self.seed(store) } catch { self.failed(error) }
+            }
+        }
+        if restart {
+            resume()
+        } else if reschedule {
+            // Preserve the device and process baselines when changing speed.
+            scheduleTimer()
+        }
         changed?()
     }
     func togglePause() {
@@ -177,9 +277,9 @@ final class Recorder {
         changed?()
     }
     private func resetSensors() {
-        queue.async {
+        probes.async {
             self.sensors = Sensors()
-            self.alerts.resetConnections()
+            self.queue.async { self.alerts.resetConnections() }
         }
     }
     private func resume() {
@@ -187,52 +287,76 @@ final class Recorder {
         paused = false
         timer?.invalidate()
         if restarting { resetSensors() }
+        let started = Date()
+        probes.async { self.crashMonitor = CrashMonitor(since: started) }
         connections.stop()
         if preferences.enabled.contains(.events) {
-            connections.onChange = { [weak self] event in
+            connections.onChange = { [weak self] event, needsSample in
                 guard let self, !self.sleeping else { return }
                 self.record(event)
-                self.changed?()
-                self.sample()
+                if needsSample { self.sample() }
             }
             connections.start()
         }
         counter.start(preferences.enabled)
         counter.setAway(locked || sleeping)
-        let timer = Timer(timeInterval: preferences.interval, repeats: true) { [weak self] _ in self?.sample() }
-        timer.tolerance = min(5, preferences.interval * 0.1)
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        scheduleTimer()
         sample(force: true)
     }
+    private func scheduleTimer() {
+        timer?.invalidate()
+        let intervals = preferences.samplingLevel.intervals
+        let seconds = intervals.sample
+        let timer = Timer(fire: Date().addingTimeInterval(seconds), interval: seconds, repeats: true) {
+            [weak self] _ in self?.sample()
+        }
+        timer.tolerance = intervals.tolerance
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
     func sample(force: Bool = false) {
-        guard !testMode, !paused, !sleeping, force || !sampling else { return }
-        sampling = true
+        guard !testMode, !paused, !sleeping, force || pendingSamples == 0 else { return }
+        pendingSamples += 1
         let pollDevices = !connections.detected
         let activity = counter.take()
+        let away = locked
         let prefs = preferences
         let now = Date()
-        queue.async {
-            defer { DispatchQueue.main.async { self.sampling = false } }
-            guard let store = self.store else { return }
-            do {
-                let frame = self.sensors.read(machine: self.machine, at: now, activity: activity, prefs: prefs)
-                let devices = pollDevices && prefs.enabled.contains(.events) ? Registry.thunderbolt() : []
-                let events = self.alerts.evaluate(frame, devices: devices, prefs: prefs, trackConnections: pollDevices)
-                let records = events.map { Frame(machine: self.machine, date: now, origin: .event, event: $0) }
-                try store.save([frame] + records)
-                try store.cacheCompletedHour(at: now, machine: self.machine)
-                try self.maintenance(store)
-                DispatchQueue.main.async {
-                    self.failure = nil
-                    self.latest = frame
-                    for event in events where event.warning {
-                        self.warning = event
-                        if prefs.notifications { self.notify(event) }
+        // Hardware and nettop can take seconds. Leave the writer free to
+        // hand a new window a snapshot of the most recent committed sample.
+        probes.async {
+            guard self.queue.sync(execute: { self.store != nil }) else {
+                DispatchQueue.main.async { self.pendingSamples -= 1 }
+                return
+            }
+            let frame = self.sensors.read(
+                machine: self.machine, at: now, activity: activity, prefs: prefs, away: away)
+            let transitions = activity.transitions.map { date, event in
+                Frame(id: "app-" + UUID().uuidString, machine: self.machine, date: date, origin: .event, event: event)
+            }
+            let crashes = prefs.enabled.isSuperset(of: [.events, .apps])
+                ? self.crashMonitor.poll(machine: self.machine, at: now, force: force) : []
+            let devices = pollDevices && prefs.enabled.contains(.events) ? Registry.thunderbolt() : []
+            self.queue.async {
+                defer { DispatchQueue.main.async { self.pendingSamples -= 1 } }
+                guard let store = self.store else { return }
+                do {
+                    let events = self.alerts.evaluate(
+                        frame, devices: devices, prefs: prefs, trackConnections: pollDevices)
+                    let records = events.map { Frame(machine: self.machine, date: now, origin: .event, event: $0) }
+                    try store.record(frame, events: records + transitions + crashes)
+                    self.maintenance(store)
+                    DispatchQueue.main.async {
+                        self.failure = nil
+                        self.latest = frame
+                        for event in events where event.warning {
+                            self.warning = event
+                            if prefs.notifications { self.notify(event) }
+                        }
+                        self.changed?()
                     }
-                    self.changed?()
-                }
-            } catch { self.failed(error) }
+                } catch { self.failed(error) }
+            }
         }
     }
     private func notify(_ event: DiaryEvent) {
@@ -249,8 +373,18 @@ final class Recorder {
             self.changed?()
         }
     }
+    // Changes, explicit refreshes and exports must stay ordered after already
+    // captured activity. In particular a late sample must not undo a clear.
+    private func afterSampling(_ operation: @escaping () -> Void) {
+        probes.async { self.queue.async { operation() } }
+    }
+    #if DIARY_TEST
+        func simulateProbe(_ operation: @escaping () -> Void) {
+            probes.async { operation() }
+        }
+    #endif
     func work<T>(_ operation: @escaping (DiaryStore) throws -> T, then: @escaping (Result<T, Error>) -> Void) {
-        queue.async {
+        afterSampling {
             let result = Result<T, Error> {
                 guard let store = self.store else { throw DiaryError("无法打开数据库，请检查存储位置。") }
                 return try operation(store)
@@ -258,8 +392,57 @@ final class Recorder {
             DispatchQueue.main.async { then(result) }
         }
     }
+
+    // SQLite WAL gives each reader a consistent snapshot while sampling continues.
+    @discardableResult
+    func read<T>(
+        purpose: ReadPurpose = .display, _ operation: @escaping (DiaryStore) throws -> T,
+        then: @escaping (Result<T, Error>) -> Void
+    ) -> ReadRequest {
+        let job = ReadRequest()
+        let begin = { [self] in
+            guard !job.isCancelled else { return }
+            guard let writer = self.store else {
+                DispatchQueue.main.async {
+                    if !job.isCancelled { then(.failure(DiaryError("无法打开数据库，请检查存储位置。"))) }
+                }
+                return
+            }
+            let revision = writer.revision
+            let url = writer.url
+            let target: DispatchQueue
+            switch purpose {
+            case .display, .refresh: target = self.reports
+            case .export: target = self.exports
+            case .maintenance: target = self.summaries
+            }
+            target.async {
+                guard !job.isCancelled else { return }
+                let result = Result<T, Error> {
+                    let reader = try DiaryStore(reading: url, cancelled: { job.isCancelled }) { entry in
+                        self.queue.async {
+                            // Do not resurrect cached data after a concurrent clear,
+                            // import, retention pass or storage relocation.
+                            guard self.store === writer, writer.revision == revision else { return }
+                            try? writer.saveCache(entry)
+                        }
+                    }
+                    return try reader.snapshot(operation)
+                }
+                DispatchQueue.main.async {
+                    if !job.isCancelled { then(result) }
+                }
+            }
+        }
+        if purpose == .refresh || purpose == .export {
+            afterSampling(begin)
+        } else {
+            queue.async { begin() }
+        }
+        return job
+    }
     func relocate(to target: URL, then: @escaping (Result<String, Error>) -> Void) {
-        queue.async {
+        afterSampling {
             let result = Result<String, Error> {
                 let new: DiaryStore
                 if let current = self.store {
@@ -270,6 +453,8 @@ final class Recorder {
                 }
                 try self.seed(new)
                 self.store = new
+                self.lastRollup = .distantPast
+                self.maintenance(new)
                 self.defaults.set(target, forKey: "storage")
                 return "已切换到 \(new.url.path)。原数据库保留在原位置。"
             }
@@ -330,6 +515,7 @@ final class Recorder {
         if !paused && !testMode { sample(force: true) }
         counter.stop()
         connections.stop()
+        probes.sync {}
         queue.sync {
             if !testMode { defaults.set(false, forKey: "running") }
             store = nil

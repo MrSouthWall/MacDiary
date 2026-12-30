@@ -124,12 +124,17 @@ extension Dashboard {
     }
     func folderPanel() {
         let list = UI.column([])
-        let status = UI.label("仅保留在此窗口", size: 12, color: .secondaryLabelColor)
-        let choose = ActionButton("选择文件夹…", icon: "folder") { [weak self, weak list, weak status] in
+        let status = UI.label("60 秒 · 路径不保存", .secondary)
+        let stop = ActionButton("停止并清空") { [weak self] in self?.endTrace() }
+        stop.isHidden = true
+        list.isHidden = true
+        let choose = ActionButton("选择文件夹…", icon: "folder") { [weak self, weak list, weak status, weak stop] in
             guard let self, let list, let status else { return }
-            self.pickFolder { [weak self, weak list, weak status] url in
+            self.pickFolder { [weak self, weak list, weak status, weak stop] url in
                 guard let self, let list, let status else { return }
                 self.trace?.stop()
+                stop?.isHidden = false
+                list.isHidden = false
                 let trace = FolderTrace(url)
                 self.trace = trace
                 trace.start { [weak list, weak status] rows, remaining in
@@ -142,12 +147,12 @@ extension Dashboard {
             }
         }
         choose.isEnabled = !recorder.paused
-        let stop = ActionButton("停止并清空") { [weak self] in self?.endTrace() }
         add(
             UI.card([
-                UI.title("限时文件活动", symbol: "folder"),
-                UI.note("仅观察选定目录 60 秒。文件变化来自系统事件，进程按同时打开的文件匹配。打开方式和偏移变化不能证明实际读写字节数，极短操作可能遗漏。路径不写入日记。"),
-                UI.row([choose, stop, UI.space(), status]), list,
+                UI.title("实时追踪", symbol: "folder",
+                    help: "仅观察选定目录 60 秒，路径不写入日记。进程按同时打开的文件匹配，不能据此确定实际读写量。",
+                    trailing: UI.row([status, stop, choose], gap: UI.Space.row)),
+                list,
             ]))
     }
 }

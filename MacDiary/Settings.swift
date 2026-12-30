@@ -3,12 +3,35 @@ import ServiceManagement
 import UserNotifications
 
 extension Dashboard {
+    func historyButton() -> NSButton {
+        let button = ActionButton(recorder.importing ? "正在导入…" : "导入系统历史…", icon: "clock.arrow.circlepath") {
+            [weak self] in self?.confirmHistory()
+        }
+        button.isEnabled = !recorder.importing
+        return button
+    }
     func settings() {
+        if detail == .rules {
+            budgetSettings()
+            aiSettings()
+            return
+        }
+        if detail == .data {
+            dataSettings()
+            return
+        }
         let prefs = recorder.preferences
-        let times = [15.0, 30, 60, 300]
-        let speed = Choice(["15 秒", "30 秒", "1 分钟", "5 分钟"], index: times.firstIndex(of: prefs.interval) ?? 2) {
-            [weak self] i in
-            self?.modify { $0.interval = times[i] }
+        let levels = SamplingLevel.allCases
+        let speed = NSSegmentedControl(labels: levels.map(\.title), trackingMode: .selectOne,
+                                       target: self, action: #selector(changeSamplingLevel(_:)))
+        speed.selectedSegment = levels.firstIndex(of: prefs.samplingLevel) ?? 1
+        speed.setAccessibilityLabel("采样频率")
+        for (index, level) in levels.enumerated() {
+            speed.setWidth(54, forSegment: index)
+            speed.setToolTip(level.intervals.description, forSegment: index)
+        }
+        let guide = UI.info(label: "如何选择采样频率") { [selected = prefs.samplingLevel] in
+            Dashboard.samplingGuide(selected)
         }
         let notifications = Toggle("异常时通知我", prefs.notifications) { [weak self] on in
             guard let self else { return }
@@ -27,9 +50,15 @@ extension Dashboard {
                 }
             }
         }
+        let sampling = prefs.samplingLevel.intervals
+        func controlRow(_ controls: [NSView], equal: Bool = false) -> NSView {
+            UI.row(controls, equal: equal).fixed(nil, UI.Space.page)
+        }
         var top = [
-            UI.title("后台记录", symbol: "waveform.path.ecg"),
-            UI.row([UI.label("采样间隔"), speed, UI.space(), notifications]),
+            UI.title("后台记录", symbol: "waveform.path.ecg",
+                help: "关闭窗口后继续记录。默认使用标准频率。\n\n" + sampling.description
+                    + "\n\n屏幕休眠、低电量模式或热压力较高时，应用流量和温度探测间隔至少为 5 分钟。键鼠及设备事件按发生时间统计。"),
+            controlRow([UI.label("采样频率"), UI.space(), speed, guide]),
         ]
         if #available(macOS 13, *) {
             let login = Toggle("登录 Mac 时自动启动", SMAppService.mainApp.status == .enabled) { [weak self] on in
@@ -39,14 +68,17 @@ extension Dashboard {
                 } catch { self?.message("无法调整登录启动", error.localizedDescription) }
                 self?.render()
             }
-            top.append(UI.row([login, UI.space()]))
+            top.append(controlRow([login, UI.space()]))
         } else {
-            top.append(UI.note("可在“系统偏好设置 → 用户与群组 → 登录项”中加入 MacDiary。"))
+            top.append(controlRow([UI.label("可在系统偏好设置的登录项中添加 MacDiary。", .secondary)]))
         }
-        top.append(UI.note("关闭主窗口后继续在菜单栏记录。活跃时间按过去 60 秒内有操作估计。SMART 每 5 分钟读取一次。"))
-        add(UI.card(top))
+        top.append(controlRow([notifications, UI.space()]))
+        top.append(UI.divider())
+        top.append(controlRow([UI.icon("clock", 15, color: .secondaryLabelColor),
+                               UI.label("每 \(sampling.sampleTime) 记录一次系统与应用资源", .secondary), UI.space()]))
 
-        var modules = [UI.title("统计模块", symbol: "switch.2")]
+        var modules = [UI.title("统计模块", symbol: "switch.2",
+            help: "关闭模块后保留已有记录。应用日记会记录应用名和进程名。与事件日记同时开启时，记录前台切换、应用启动退出和可访问的崩溃报告时间。键盘日记仅统计键位次数，不保存输入内容和顺序。")]
         let checks = Section.modules.map { section in
             Toggle(section.title, prefs.enabled.contains(section)) { [weak self] on in
                 guard let self else { return }
@@ -57,21 +89,95 @@ extension Dashboard {
             }
         }
         for i in stride(from: 0, to: checks.count, by: 3) {
-            modules.append(UI.row(Array(checks[i..<i + 3]), equal: true))
+            modules.append(controlRow(Array(checks[i..<i + 3]), equal: true))
         }
         modules.append(UI.divider())
         let keyboardState =
-            recorder.keyboardAvailable ? "键盘统计已授权" : prefs.enabled.contains(.keyboard) ? "等待输入监控权限" : "键盘统计默认关闭"
+            prefs.enabled.contains(.keyboard) && !recorder.keyboardAvailable && !recorder.paused
+            ? "授权后请重开键盘日记" : "不保存输入内容和顺序"
         let access = ActionButton("输入监控设置…") {
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
                 NSWorkspace.shared.open(url)
             }
         }
-        modules.append(UI.row([UI.label(keyboardState, weight: .medium), UI.space(), access]))
-        modules.append(UI.note("只按物理键位累计次数，不记录键入的文字、顺序、剪贴板或网址。授权后请重新开启模块。应用日记会记录应用名和进程名。已关闭的模块保留原有历史。"))
-        add(UI.card(modules))
+        access.isHidden = !prefs.enabled.contains(.keyboard)
+        modules.append(controlRow([UI.icon("lock.shield", 15, color: .secondaryLabelColor),
+            UI.label(keyboardState, .secondary), UI.space(), access]))
+        add(UI.pair(UI.card(top), UI.card(modules)))
+
+        func destination(_ detail: Detail, symbol: String, description: String) -> NSView {
+            UI.card([controlRow([UI.icon(symbol), detailLink(detail), UI.space()]),
+                     UI.label(description, .secondary)], gap: UI.Space.small)
+        }
+        add(UI.pair(
+            destination(.rules, symbol: "slider.horizontal.3", description: "AI 工具关键词、硬盘写入预算"),
+            destination(.data, symbol: "internaldrive", description: "导入记录、存储位置、清除历史")
+        ))
+    }
+
+    private static func samplingGuide(_ selected: SamplingLevel) -> NSView {
+        let width: CGFloat = 328
+        func note(_ text: String, _ style: UI.Style = .body) -> NSTextField {
+            let label = UI.wrapping(text, style)
+            label.preferredMaxLayoutWidth = width
+            return label
+        }
+        var rows: [NSView] = [UI.label("如何选择采样频率", .title)]
+        for level in SamplingLevel.allCases {
+            let advice: String
+            switch level {
+            case .low: advice = "用电池或只看长期趋势时选这档，写入量最少。"
+            case .standard: advice = "适合日常记录，兼顾趋势细节和后台开销。"
+            case .high: advice = "适合临时排查卡顿，CPU 开销和写入量较高。"
+            }
+            let title = level == .standard ? level.title + "（默认）" : level.title
+            let name = UI.label(title, .heading)
+            var heading: [NSView] = [name]
+            if level == selected {
+                name.setAccessibilityLabel(title + "，当前选中")
+                heading.append(UI.icon("checkmark.circle.fill", 14, color: .controlAccentColor))
+            }
+            let timing = level.intervals
+            heading.append(UI.space())
+            heading.append(UI.label("每 \(timing.sampleTime) · 每小时 \(timing.samplesPerHour) 次", .secondary))
+            rows.append(UI.column([UI.row(heading, gap: UI.Space.tight), note(advice)], gap: UI.Space.tight))
+        }
+        rows.append(note("以上频率适用于系统与应用资源。应用流量、温度等单独采样，键鼠计数不受影响。", .secondary))
+        rows.append(UI.divider())
+        // Medians from Tests/run.sh --sampling (5 standard, 3 per other level). Deltas compare
+        // CPU seconds (including nettop) and process writes to standard.
+        func comparison(_ title: String, _ values: [String], header: Bool = false) -> NSView {
+            let cells = values.map { value in
+                let cell = UI.label(value, header ? .caption : .amount)
+                cell.alignment = .right
+                return cell
+            }
+            return UI.row([UI.label(title, header ? .caption : .emphasis).fixed(42), UI.row(cells, equal: true)])
+        }
+        rows.append(UI.column([
+            comparison("档位", ["单核占用", "CPU 耗时", "写入量"], header: true),
+            comparison(SamplingLevel.low.title, ["0.010%", "−72%", "−71%"]),
+            comparison(SamplingLevel.standard.title, ["0.037%", "基准", "基准"]),
+            comparison(SamplingLevel.high.title, ["0.117%", "+219%", "+66%"]),
+        ], gap: UI.Space.small))
+        rows.append(note("增减幅度相对标准档。单核占用按每小时采样的 CPU 耗时折算。写入量取自系统进程统计，受缓存影响较大。数据来自一台 Mac 的加速测试，仅供参考。", .secondary))
+        return UI.column(rows).fixed(width)
+    }
+
+    @objc private func changeSamplingLevel(_ control: NSSegmentedControl) {
+        let levels = SamplingLevel.allCases
+        guard levels.indices.contains(control.selectedSegment) else { return }
+        let level = levels[control.selectedSegment]
+        guard level != recorder.preferences.samplingLevel else { return }
+        modify { $0.samplingLevel = level }
+    }
+
+    private func aiSettings() {
+        let prefs = recorder.preferences
         let ai = NSTextField(string: prefs.aiNames.joined(separator: ", "))
-        ai.placeholderString = "用英文逗号分隔应用名称"
+        ai.placeholderString = "用逗号分隔应用名称"
+        ai.setAccessibilityLabel("AI 工具关键词")
+        ai.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let saveAI = ActionButton("保存名单") { [weak self, weak ai] in
             guard let names = ai?.stringValue else { return }
             self?.modify {
@@ -82,14 +188,12 @@ extension Dashboard {
         }
         add(
             UI.card([
-                UI.title("AI 工具", symbol: "sparkles"), UI.row([ai, saveAI]),
-                UI.note("按应用名称包含的关键词匹配。修改后用于新采样和关联分析，历史热图保留当时的分类。"),
+                UI.title("AI 工具关键词", symbol: "sparkles", help: "用逗号分隔应用名称关键词。修改后用于新采样和关联分析，历史热图保留原有分类。"),
+                UI.row([ai, saveAI]),
             ]))
-        budgetSettings()
-        let history = ActionButton(recorder.importing ? "正在导入…" : "导入系统历史…", icon: "clock.arrow.circlepath") {
-            [weak self] in self?.confirmHistory()
-        }
-        history.isEnabled = !recorder.importing
+    }
+    private func dataSettings() {
+        let history = historyButton()
         let archive = ActionButton("导入其他 Mac…", icon: "square.and.arrow.down") { [weak self] in self?.importArchive() }
         let change = ActionButton("更改位置…", icon: "folder") { [weak self] in
             self?.pickFolder { [weak self] url in
@@ -97,13 +201,26 @@ extension Dashboard {
                 self.recorder.relocate(to: url, then: self.done)
             }
         }
-        let path = UI.note(recorder.folder.path)
+        change.toolTip = "复制数据库并切换到新位置，旧文件保留"
+        let path = UI.label(recorder.folder.path, .secondary)
+        path.lineBreakMode = .byTruncatingMiddle
+        path.toolTip = recorder.folder.path
         path.isSelectable = true
         add(
             UI.card([
-                UI.title("本地数据", symbol: "internaldrive"), path, UI.row([change, history, archive, UI.space()]),
-                UI.note("所有数据存储为本机 SQLite。30 天后按小时汇总，事件保留原始时间。更改位置会复制数据库并切换到新目录，旧文件保留。使用外置系统盘时，可选择内置盘的文件夹。"),
+                UI.title("本地数据", symbol: "internaldrive",
+                    help: "详细采样保留 30 天，之后按小时汇总。事件保留原始时间。更改位置会复制数据库，旧文件保留。",
+                    trailing: UI.row([history, archive])),
+                UI.row([path, change]),
             ]))
+        let status = UI.column([])
+        samplingStatus = status
+        if let frame = recorder.latest {
+            populateSamplingStatus(status, frame: frame)
+        } else {
+            status.addArrangedSubview(UI.label("等待本机采样", .secondary))
+        }
+        add(UI.card([status]))
         let clear = ActionButton("清除所选日期…", icon: "trash") { [weak self] in self?.confirmRemoval() }
         clear.hasDestructiveAction = true
         var selection: [NSView] = [UI.title("清除历史", symbol: "trash")]
@@ -116,6 +233,43 @@ extension Dashboard {
             ]))
         add(UI.card(selection))
     }
+    func populateSamplingStatus(_ status: NSStackView, frame: Frame) {
+        for item in status.arrangedSubviews { item.removeFromSuperview() }
+        let title = recorder.paused ? "本机最近采样 · 已暂停" : "本机最近采样"
+        status.addArrangedSubview(UI.title(title, symbol: "waveform.path.ecg",
+            trailing: UI.label(Fmt.date(frame.date, "MM/dd HH:mm:ss"), .secondary)))
+        var fields: [(String, String)] = []
+        let stats = frame.stats
+        let enabled = recorder.preferences.enabled
+        func reading(_ section: Section, _ key: Metric, _ missing: String = "暂无读数") {
+            guard enabled.contains(section) else { return }
+            fields.append((section.title, stats[key] == nil ? missing : stats.text(key)))
+        }
+        reading(.keyboard, .keys, recorder.keyboardAvailable ? "等待采样" : "未监听")
+        reading(.mouse, .clicks)
+        if enabled.contains(.apps) { fields.append(("应用与进程", "\(frame.apps.count) 项")) }
+        if enabled.contains(.disks) { fields.append(("实体硬盘", "\(frame.drives.count) 块")) }
+        reading(.performance, .cpu)
+        reading(.memory, .memory)
+        if enabled.contains(.network) {
+            fields.append(("网络接口", frame.telemetry?.interfaces.isEmpty == false
+                ? "\(frame.telemetry?.interfaces.count ?? 0) 个" : "等待计数"))
+        }
+        reading(.battery, .level, "无电池读数")
+        if !fields.isEmpty { status.addArrangedSubview(UI.details(fields)) }
+        if let extra = frame.telemetry {
+            if let date = extra.thermalAt {
+                status.addArrangedSubview(UI.line("温度与风扇", Fmt.date(date, "HH:mm:ss") + " · \(extra.sensors?.count ?? 0) 路"))
+            }
+            if let date = extra.trafficAt {
+                status.addArrangedSubview(UI.line("应用流量", Fmt.date(date, "HH:mm:ss") + (extra.trafficFailed == true ? " · 失败" : " · 成功")))
+            }
+        }
+        for drive in frame.drives.values.sorted(by: { $0.bsd < $1.bsd }) {
+            if let smart = drive.smart { status.addArrangedSubview(UI.line(drive.bsd + " · SMART", smart.summary)) }
+        }
+    }
+
     private func modify(_ change: (inout Preferences) -> Void) {
         var prefs = recorder.preferences
         change(&prefs)
@@ -125,7 +279,7 @@ extension Dashboard {
     private func budgetSettings() {
         let drives = recorder.latest?.drives.values.sorted { $0.name < $1.name } ?? []
         guard !drives.isEmpty else {
-            add(UI.empty("记录到实体硬盘后即可设置每日、每周和每月写入预算。", icon: "externaldrive"))
+            add(UI.card([UI.title("写入预算", symbol: "externaldrive", trailing: UI.label("暂无实体硬盘采样", .secondary))]))
             return
         }
         let index = drives.firstIndex { $0.id == (budgetID ?? driveID) } ?? 0
@@ -135,10 +289,12 @@ extension Dashboard {
             self?.budgetID = drives[i].id
             self?.render()
         }
+        picker.widthAnchor.constraint(lessThanOrEqualToConstant: 320).isActive = true
         budgetFields = [budget.daily, budget.weekly, budget.monthly].map { v in
             let field = NSTextField(string: v == 0 ? "0" : String(v))
             field.alignment = .right
             field.fixed(74)
+            field.toolTip = "单位 GB，填 0 关闭"
             return field
         }
         var fields = [NSView]()
@@ -155,15 +311,15 @@ extension Dashboard {
         }
         add(
             UI.card([
-                UI.title("写入预算 · GB", symbol: "externaldrive", trailing: picker), UI.row(fields + [UI.space(), save]),
-                UI.note("0 表示关闭。达到预算后写入事件日记并标记菜单栏。开启通知后同时发送系统提醒。预算是个人用量目标。"),
+                UI.title("写入预算 · GB", symbol: "externaldrive", help: "达到预算后记录事件并标记菜单栏。开启通知后会收到提醒。", trailing: picker),
+                UI.row(fields + [UI.label("0 为关闭", .caption), UI.space(), save]),
             ]))
     }
     func confirmHistory() {
         guard let window = view.window else { return }
         let panel = NSAlert()
         panel.messageText = "导入本机可用历史？"
-        panel.informativeText = "从系统保留的 PowerLog、最近 10 天的 SystemStats 和诊断报告中读取已开启模块的统计。仅导入本机开始记录前的资源数据，可能包含应用名和进程名。"
+        panel.informativeText = "从系统保留的 PowerLog、最近 10 天的 SystemStats 和诊断报告（含应用崩溃）中读取已开启模块的统计。仅导入本机开始记录前的资源数据，可能包含应用名和进程名。"
         panel.addButton(withTitle: "导入")
         panel.addButton(withTitle: "取消")
         panel.beginSheetModal(for: window) { [weak self] response in

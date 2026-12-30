@@ -11,34 +11,30 @@ final class MainWindow: NSWindowController, NSToolbarDelegate, NSWindowDelegate 
     private let exportID = NSToolbarItem.Identifier("export")
     private let refreshID = NSToolbarItem.Identifier("refresh")
 
-    init(recorder: Recorder) {
+    init(recorder: Recorder, initial: Section? = .overview) {
         dashboard = Dashboard(recorder: recorder)
+        // Start the read while AppKit builds the window. No second reload on first display.
+        if let initial { dashboard.show(initial) }
+        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1300, height: 900)
+        let size = NSSize(width: min(1160, visible.width - 36), height: min(812, visible.height - 64))
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1160, height: 816),
+            contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.titled, .resizable, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered,
-            defer: false)
+            defer: true)
         super.init(window: window)
         window.delegate = self
-        let item = NSSplitViewItem(sidebarWithViewController: sidebar)
-        item.minimumThickness = 184
-        item.maximumThickness = 270
-        item.preferredThicknessFraction = 0.18
-        item.canCollapse = true
-        let content = NSSplitViewItem(viewController: dashboard)
-        content.minimumThickness = 660
-        split.addSplitViewItem(item)
-        split.addSplitViewItem(content)
-        split.splitView.autosaveName = "MacDiarySplit"
-        window.contentViewController = split
         window.title = "MacDiary"
         window.titleVisibility = .hidden
         window.toolbarStyle = .unified
+        // The content pane owns the separator so AppKit won't draw a second one.
+        window.titlebarSeparatorStyle = .none
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 866, height: 585)
         dates.selectedSegment = 0
         dates.target = self
         dates.action = #selector(selectRange)
         dates.segmentStyle = .automatic
+        dates.setAccessibilityLabel("时间范围")
         for i in 0..<dates.segmentCount { dates.setWidth(i == 5 ? 74 : 52, forSegment: i) }
         let menu = NSMenu()
         for period in [Period.seven, .thirty, .all, .custom] {
@@ -52,19 +48,32 @@ final class MainWindow: NSWindowController, NSToolbarDelegate, NSWindowDelegate 
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
         window.toolbar = toolbar
-        let visible = window.screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1300, height: 900)
-        window.setContentSize(NSSize(width: min(1160, visible.width - 36), height: min(812, visible.height - 64)))
         window.center()
         window.setFrameAutosaveName("MacDiaryWindow")
+        // Resolve title bar, toolbar and saved geometry before laying out the split view.
+        let item = NSSplitViewItem(sidebarWithViewController: sidebar)
+        item.minimumThickness = 192
+        item.maximumThickness = 270
+        item.preferredThicknessFraction = 0.18
+        item.canCollapse = true
+        let content = NSSplitViewItem(viewController: dashboard)
+        content.minimumThickness = 660
+        split.addSplitViewItem(item)
+        split.addSplitViewItem(content)
+        split.splitView.autosaveName = "MacDiarySplit"
+        window.contentViewController = split
         sidebar.didChoose = { [weak self] section in self?.navigate(section) }
         dashboard.navigate = { [weak self] section in self?.navigate(section) }
         dashboard.periodChanged = { [weak self] in self?.syncDates() }
-        navigate(.overview)
+        if let initial { sidebar.select(initial) }
+        if initial == .settings || initial == .year { syncDates() }
     }
     required init?(coder: NSCoder) { fatalError() }
     func windowWillClose(_ notification: Notification) {
-        dashboard.endTrace()
+        dashboard.suspend()
     }
+    func windowWillMiniaturize(_ notification: Notification) { dashboard.player?.pause() }
+    func windowDidDeminiaturize(_ notification: Notification) { dashboard.update() }
     func navigate(_ section: Section) {
         sidebar.select(section)
         dashboard.show(section)
@@ -73,14 +82,22 @@ final class MainWindow: NSWindowController, NSToolbarDelegate, NSWindowDelegate 
     func update() {
         if dashboard.recorder.paused { dashboard.endTrace() }
         sidebar.status(dashboard.recorder)
-        if window?.isVisible == true { dashboard.update() }
+        if window?.isVisible == true, window?.isMiniaturized == false { dashboard.update() }
     }
     private func syncDates() {
         let period = dashboard.period
         dates.setLabel(period.rawValue >= Period.seven.rawValue ? period.title : "更多", forSegment: 5)
         dates.selectedSegment = min(period.rawValue, 5)
-        dates.isEnabled = dashboard.section != .settings && dashboard.section != .year
-        if dashboard.section == .year { dates.selectedSegment = 4 }
+        let order = toolbarDefaultItemIdentifiers(toolbar)
+        for id in [rangeID, refreshID, exportID] {
+            let visible = dashboard.showsReport && (id != rangeID || dashboard.section != .year)
+            let position = toolbar.items.firstIndex { $0.itemIdentifier == id }
+            if !visible, let position {
+                toolbar.removeItem(at: position)
+            } else if visible, position == nil, let index = order.firstIndex(of: id) {
+                toolbar.insertItem(withItemIdentifier: id, at: min(index, toolbar.items.count))
+            }
+        }
     }
     @objc private func selectRange() {
         if dates.selectedSegment == 5 {
@@ -97,7 +114,7 @@ final class MainWindow: NSWindowController, NSToolbarDelegate, NSWindowDelegate 
     }
     @objc private func refresh() {
         dashboard.recorder.sample()
-        dashboard.reload()
+        dashboard.reload(afterSample: true)
     }
     @objc private func save(_ sender: NSMenuItem) { dashboard.export(index: sender.tag) }
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -144,12 +161,17 @@ final class MainWindow: NSWindowController, NSToolbarDelegate, NSWindowDelegate 
 }
 
 final class Sidebar: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
+    private enum Row: Equatable {
+        case group(String), page(Section)
+    }
     private let table = NSTableView()
-    private let rows: [Section?] = [
-        .overview, nil, .keyboard, .mouse, .apps, nil, .disks, .memory, .performance, .network, .battery, .events, nil,
-        .replay, .year, .compare,
+    private let rows: [Row] = [
+        .page(.overview),
+        .group("活动"), .page(.keyboard), .page(.mouse), .page(.apps),
+        .group("系统"), .page(.disks), .page(.memory), .page(.performance), .page(.network), .page(.battery), .page(.events),
+        .group("回顾"), .page(.replay), .page(.year), .page(.compare),
     ]
-    private let state = UI.label("正在记录", size: 12, weight: .medium)
+    private let state = UI.label("正在记录", .emphasis)
     private let dot = UI.icon("circle.fill", 8, color: .systemGreen)
     var didChoose: ((Section) -> Void)?
     private var selecting = false
@@ -159,42 +181,42 @@ final class Sidebar: NSViewController, NSTableViewDataSource, NSTableViewDelegat
         base.material = .sidebar
         base.blendingMode = .behindWindow
         view = base
-        let icon = UI.icon("waveform.path.ecg.rectangle.fill", 23)
-        let brand = UI.row([icon, UI.label("MacDiary", size: 19, weight: .bold)], gap: 8)
         let list = NSScrollView()
+        list.automaticallyAdjustsContentInsets = false
         list.hasVerticalScroller = true
         list.autohidesScrollers = true
         list.drawsBackground = false
         table.style = .sourceList
-        table.backgroundColor = .clear
+        table.rowSizeStyle = .default
         table.headerView = nil
         table.addTableColumn(NSTableColumn(identifier: .init("sections")))
         table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
-        table.intercellSpacing = .init(width: 0, height: 3)
         table.delegate = self
         table.dataSource = self
         table.allowsEmptySelection = true
         list.documentView = table
         settings = ActionButton("", icon: "gearshape") { [weak self] in self?.didChoose?(.settings) }
         settings.toolTip = "设置"
+        settings.setAccessibilityLabel("设置")
         settings.isBordered = false
-        settings.fixed(28, 25)
-        let footer = UI.glass(UI.row([dot, state, UI.space(), settings], gap: 5), radius: 20)
-        for child in [brand, list, footer] {
+        settings.fixed(28, 24)
+        let separator = UI.divider()
+        let footer = UI.row([dot, state, UI.space(), settings])
+        for child in [list, separator, footer] {
             child.translatesAutoresizingMaskIntoConstraints = false
             base.addSubview(child)
         }
         NSLayoutConstraint.activate([
-            brand.topAnchor.constraint(equalTo: base.safeAreaLayoutGuide.topAnchor, constant: 12),
-            brand.leadingAnchor.constraint(equalTo: base.leadingAnchor, constant: 20),
-            brand.trailingAnchor.constraint(equalTo: base.trailingAnchor, constant: -10),
-            list.topAnchor.constraint(equalTo: brand.bottomAnchor, constant: 14),
-            list.leadingAnchor.constraint(equalTo: base.leadingAnchor, constant: 5),
-            list.trailingAnchor.constraint(equalTo: base.trailingAnchor, constant: -5),
-            list.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -5),
-            footer.leadingAnchor.constraint(equalTo: base.leadingAnchor, constant: 12),
-            footer.trailingAnchor.constraint(equalTo: base.trailingAnchor, constant: -12),
-            footer.bottomAnchor.constraint(equalTo: base.bottomAnchor, constant: -12),
+            list.topAnchor.constraint(equalTo: base.safeAreaLayoutGuide.topAnchor),
+            list.leadingAnchor.constraint(equalTo: base.leadingAnchor),
+            list.trailingAnchor.constraint(equalTo: base.trailingAnchor),
+            list.bottomAnchor.constraint(equalTo: separator.topAnchor),
+            separator.leadingAnchor.constraint(equalTo: base.leadingAnchor),
+            separator.trailingAnchor.constraint(equalTo: base.trailingAnchor),
+            footer.topAnchor.constraint(equalTo: separator.bottomAnchor, constant: UI.Space.row),
+            footer.leadingAnchor.constraint(equalTo: base.leadingAnchor, constant: UI.Space.inset),
+            footer.trailingAnchor.constraint(equalTo: base.trailingAnchor, constant: -UI.Space.section),
+            footer.bottomAnchor.constraint(equalTo: base.bottomAnchor, constant: -UI.Space.row),
         ])
     }
     func status(_ recorder: Recorder) {
@@ -207,7 +229,7 @@ final class Sidebar: NSViewController, NSTableViewDataSource, NSTableViewDelegat
         selecting = true
         defer { selecting = false }
         settings.contentTintColor = section == .settings ? .systemBlue : .secondaryLabelColor
-        if let index = rows.firstIndex(of: section) {
+        if let index = rows.firstIndex(of: .page(section)) {
             table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
             table.scrollRowToVisible(index)
         } else {
@@ -215,31 +237,33 @@ final class Sidebar: NSViewController, NSTableViewDataSource, NSTableViewDelegat
         }
     }
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
-    func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool { rows[row] == nil }
-    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { rows[row] != nil }
-    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat { rows[row] == nil ? 29 : 32 }
+    func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool {
+        if case .group = rows[row] { return true }
+        return false
+    }
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+        if case .page = rows[row] { return true }
+        return false
+    }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard let section = rows[row] else {
-            return UI.label(
-                row == 1 ? "活动" : row == 5 ? "系统" : "回顾", size: 11, weight: .semibold, color: .secondaryLabelColor)
-        }
         let cell = NSTableCellView()
-        let symbol = UI.icon(section.icon, 15)
-        let label = UI.label(section.title, size: 13, weight: .medium)
+        let label = NSTextField(labelWithString: "")
+        cell.addSubview(label)
         cell.textField = label
-        cell.imageView = symbol
-        let line = UI.row([symbol, label], gap: 8)
-        line.translatesAutoresizingMaskIntoConstraints = false
-        cell.addSubview(line)
-        NSLayoutConstraint.activate([
-            line.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 5),
-            line.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-            line.trailingAnchor.constraint(equalTo: cell.trailingAnchor),
-        ])
+        switch rows[row] {
+        case .group(let title):
+            label.stringValue = title
+        case .page(let section):
+            label.stringValue = section.title
+            let icon = NSImageView()
+            icon.image = NSImage(systemSymbolName: section.icon, accessibilityDescription: nil)
+            cell.addSubview(icon)
+            cell.imageView = icon
+        }
         return cell
     }
     func tableViewSelectionDidChange(_ notification: Notification) {
-        if !selecting, rows.indices.contains(table.selectedRow), let section = rows[table.selectedRow] {
+        if !selecting, rows.indices.contains(table.selectedRow), case .page(let section) = rows[table.selectedRow] {
             didChoose?(section)
         }
     }

@@ -49,6 +49,13 @@ struct Checks {
         return row
     }
     static func core() throws {
+        precondition(RatioRing.share(45, of: 60) == 0.75)
+        precondition(RatioRing.share(0, of: 20) == 0)
+        precondition(RatioRing.share(nil, of: 10) == nil && RatioRing.share(0, of: 0) == nil)
+        precondition(RatioRing.share(90, of: 60) == nil && RatioRing.share(.nan, of: 60) == nil)
+        precondition(Trend.axisMaximum(97, metric: .health) == 100)
+        precondition(Trend.axisMaximum(1, metric: .clicks) == 4)
+        precondition(Trend.axisMaximum(185, metric: .cpu) >= 185)
         let store = try DiaryStore(folder: temp.appendingPathComponent("store"))
         try store.register("local", name: "Example")
         let hour = cal.dateInterval(of: .hour, for: now)!.start
@@ -168,8 +175,72 @@ struct Checks {
         prefs.set("local", forKey: "device")
         let path = temp.appendingPathComponent("gui")
         prefs.set(path, forKey: "storage")
+        prefs.removeObject(forKey: "interval")
+        prefs.removeObject(forKey: "samplingLevel")
         let db = try DiaryStore(folder: path)
-        var data = (0..<90).map { sample(cal.startOfDay(for: now).addingTimeInterval(3600 + Double($0) * 60), n: $0) }
+        var data = (0..<90).map { i -> Frame in
+            var frame = sample(cal.startOfDay(for: now).addingTimeInterval(3600 + Double(i) * 60), n: i)
+            frame.keys = ["0": Int(frame.stats.n(.keys)) - 9, "49": 5, "1": 3, "55": 1]
+            let load = (1 + sin(Double(i) * 0.16)) / 2
+            let cpu = 5 + load * 30 + Double((i * 23) % 17)
+            frame.stats[.cpu] = cpu
+            frame.stats[.cpuPeak] = cpu
+            frame.stats[.thermal] = 0
+            frame.stats[.temperature] = 44 + load * 12
+            frame.stats[.fan] = 1200 + 500 * load
+            frame.stats[.pressure] = 1
+            frame.stats[.compressed] = 1.2e9
+            frame.stats[.swapIn] = 1e6 * load
+            frame.stats[.swapOut] = 3e6 * load
+            frame.stats[.down] = 1e5 * (0.2 + pow(load, 4)) * Double(1 + i % 4)
+            frame.stats[.read] = frame.stats.n(.down) * 800 + 3e7 * Double(i % 5)
+            frame.stats[.write] = 2e7 * Double(i % 4) + 1e8 * (1 - load)
+            frame.drives["test"]?.stats[.read] = frame.stats[.read]
+            frame.drives["test"]?.stats[.write] = frame.stats[.write]
+            frame.drives["test"]?.smart = SMARTStatus(checked: frame.date, succeeded: frame.date)
+            frame.drives["test"]?.stats[.readOps] = 100
+            frame.drives["test"]?.stats[.writeOps] = 80
+            frame.drives["test"]?.stats[.iops] = 3
+            frame.stats[.userCPU] = cpu * 0.7
+            frame.stats[.kernelCPU] = cpu * 0.3
+            frame.stats[.idleCPU] = 100 - cpu
+            frame.stats[.renderer] = 11
+            frame.stats[.gpuMemory] = 2e9
+            frame.stats[.wired] = 2e9
+            frame.stats[.pageIn] = 250000
+            frame.stats[.voltage] = 11000
+            var net = Values()
+            net[.down] = frame.stats[.down]
+            net[.up] = frame.stats[.up]
+            net[.packetsIn] = 1024
+            net[.packetsOut] = 512
+            frame.telemetry = Telemetry(interfaces: ["en0": net], sensors: ["Tp00": 45, "Tg0H": 41, "F0Ac": 1100],
+                                        thermalAt: frame.date, trafficAt: frame.date, trafficFailed: false)
+            frame.stats[.health] = 93
+            frame.stats[.cycles] = 104
+            frame.stats[.charges] = i == 40 ? 1 : 0
+            frame.stats[.charging] = i >= 40 ? 1 : 0
+            frame.stats[.level] = i < 40 ? 75 - Double(i / 4) : 65 + Double((i - 40) / 2)
+            frame.stats[.left] = frame.stats.n(.clicks) - 2
+            frame.stats[.right] = 2
+            frame.stats[.other] = 0
+            frame.stats[.scroll] = 6 * load
+            var helper = AppUsage(name: "BackgroundHelper", process: "Helper", system: true)
+            helper.stats[.write] = 1e6
+            frame.include(helper)
+            return frame
+        }
+        data.append(Frame(id: "app-01", machine: "local", date: cal.startOfDay(for: now).addingTimeInterval(30),
+                          origin: .event, event: DiaryEvent("切入前台", "Example")))
+        let firstDay = cal.dateInterval(of: .year, for: cal.date(byAdding: .year, value: -1, to: now)!)!.start
+        for day in 0..<120 {
+            var frame = sample(cal.date(byAdding: .day, value: day, to: firstDay)!, n: day)
+            frame.stats[.awake] = 3600 * Double(1 + day % 8)
+            frame.stats[.active] = frame.stats.n(.awake) * (day < 60 ? 0.72 : 0.5)
+            frame.stats[.swapOut] = day < 60 ? 3e6 : 5e6
+            frame.stats[.keys] = Double(day < 60 ? 2_100 : 4_200)
+            data.append(frame)
+        }
         data.append(
             Frame(
                 machine: "local", date: cal.startOfDay(for: now).addingTimeInterval(3721), origin: .event,
@@ -179,15 +250,60 @@ struct Checks {
         let delegate = Application(recorder: recorder)
         delegate.configure()
         recorder.start()
+        let statusMenu = delegate.status!.menu!
+        delegate.menu(statusMenu, willHighlight: statusMenu.items.first)
+        let hoverUntil = Date().addingTimeInterval(0.25)
+        while Date() < hoverUntil && RunLoop.main.run(mode: .eventTracking, before: hoverUntil) {}
+        precondition(delegate.main == nil)
+        delegate.menuDidClose(statusMenu)
         delegate.openWindow()
         pump(0.4)
         let shell = delegate.main!
         let dashboard = shell.dashboard
         let window = shell.window!
+        // The test process can restore the last run's compact window.
+        window.setContentSize(.init(width: 1160, height: 812))
+        window.appearance = NSAppearance(named: .aqua)
         precondition(delegate.status?.button?.image != nil && app.activationPolicy() == .accessory)
+        func descendants<T: NSView>(_ type: T.Type, in root: NSView) -> [T] {
+            root.subviews.flatMap { view in
+                if let match = view as? T { return [match] }
+                return descendants(type, in: view)
+            }
+        }
+        func checkToolbar() {
+            let pane = dashboard.view
+            let material = pane.subviews.compactMap { $0 as? NSVisualEffectView }.first { $0.material == .titlebar }!
+            let line = pane.subviews.compactMap { $0 as? NSBox }.first { $0.boxType == .separator }!
+            let safeTop = pane.safeAreaLayoutGuide.frame.maxY
+            precondition(dashboard.scroll.contentInsets.top > 0 && material.frame.height > 0)
+            precondition(material.blendingMode == .withinWindow && material.state == .active)
+            precondition(material.frame.maxY == pane.bounds.maxY && material.frame.minY == safeTop)
+            precondition(material.frame.width == pane.bounds.width && line.frame.width == pane.bounds.width)
+            precondition(abs(line.alignmentRect(forFrame: line.frame).minY - safeTop) < 1)
+        }
+        func snapshot(_ name: String) throws {
+            window.contentView?.layoutSubtreeIfNeeded()
+            try Writer.png(dashboard.page).write(to: out.appendingPathComponent(name + ".png"))
+        }
         func contains(_ view: NSView, title: String) -> Bool {
             if let label = view as? NSTextField, label.stringValue.contains(title) { return true }
             return view.subviews.contains { contains($0, title: title) }
+        }
+        func button(_ title: String) -> ActionButton? {
+            descendants(ActionButton.self, in: dashboard.page).first { $0.title == title }
+        }
+        func checkDetail(_ panel: Dashboard.Detail) throws {
+            let parent = dashboard.section
+            guard let open = button(panel.rawValue) else { preconditionFailure("缺少入口 " + panel.rawValue) }
+            open.performClick(nil)
+            pump()
+            precondition(dashboard.detail == panel && contains(dashboard.page, title: panel.rawValue))
+            try snapshot("detail-\(panel)")
+            guard let back = button(parent.title) else { preconditionFailure("缺少返回按钮") }
+            back.performClick(nil)
+            pump()
+            precondition(dashboard.detail == nil && dashboard.section == parent && button(panel.rawValue) != nil)
         }
         func waitForPage(_ title: String, action: () -> Void) {
             let previous = dashboard.stack.arrangedSubviews.first
@@ -196,48 +312,445 @@ struct Checks {
             while Date() < deadline {
                 pump(0.04)
                 if let heading = dashboard.stack.arrangedSubviews.first, heading !== previous,
-                    contains(heading, title: title), dashboard.errorText == nil
+                    contains(heading, title: title), !contains(heading, title: "正在读取"), dashboard.errorText == nil
                 {
                     window.contentView?.layoutSubtreeIfNeeded()
                     return
                 }
             }
-            preconditionFailure("页面未载入 \(title)")
+            preconditionFailure("页面未载入 \(title)，当前 \(dashboard.section) \(dashboard.errorText ?? "")")
         }
         for section in Section.allCases {
             waitForPage(section.title) { shell.navigate(section) }
             if section == .replay {
                 let limit = Date().addingTimeInterval(5)
-                while dashboard.replayTime?.stringValue.isEmpty != false && Date() < limit { pump(0.05) }
-                precondition(dashboard.replayTime?.stringValue.contains("本地采样") == true)
+                while dashboard.player?.source.stringValue.isEmpty != false && Date() < limit { pump(0.05) }
+                precondition(dashboard.player?.source.stringValue.contains("本地采样") == true)
             }
             window.displayIfNeeded()
+            checkToolbar()
             let size = dashboard.page.bounds.size
             print("render \(section) \(size) rows \(dashboard.report.rows.count)")
             precondition(size.height > 80 && size.width > 610 && size.height < 9000)
             let png = try Writer.png(window.contentView!.superview!)
             try png.write(to: out.appendingPathComponent("\(section).png"))
-            if section == .disks {
-                dashboard.driveID = "test"
+            try snapshot("\(section)-page")
+            let hasDates = window.toolbar?.items.contains { $0.view === shell.dates } == true
+            precondition(hasDates == (section != .settings && section != .year))
+            switch section {
+            case .overview:
+                precondition(descendants(RatioRing.self, in: dashboard.page).count == 1)
+                precondition(descendants(Sparkline.self, in: dashboard.page).count == 3)
+                precondition(button("导入系统历史…") == nil)
+                // A full four-row ranking used to push all extra height below the activity footer.
+                let original = dashboard.report
+                var extra = AppUsage(name: "Notes", process: "Notes", system: false)
+                extra.stats[.foreground] = 120
+                let apps = (original.groups.values.filter { $0.stats.n(.foreground) > 0 } + [extra]).sorted { $0.name < $1.name }
+                window.setContentSize(.init(width: 1046, height: 840))
+                for count in [4, 2, 1] {
+                    dashboard.report.groups = Dictionary(uniqueKeysWithValues: apps.prefix(count).map { ($0.name, $0) })
+                    dashboard.render()
+                    pump()
+                    let pair = descendants(CardPair.self, in: dashboard.page).first!
+                    precondition(pair.isSideBySide && dashboard.report.groups.count == count)
+                    let activity = pair.subviews[0]
+                    let ring = descendants(RatioRing.self, in: activity).first!
+                    let circle = ring.convert(ring.bounds, to: activity)
+                    let footer = (activity.subviews[0] as! NSStackView).arrangedSubviews.last!
+                    let bottom = footer.convert(footer.bounds, to: activity).minY
+                    let insets = [circle.minX, activity.bounds.maxY - circle.maxY, bottom]
+                    precondition(insets.allSatisfy { abs($0 - UI.Space.section) <= 1 }, "概览内边距 \(insets)")
+                    try snapshot("overview-ranking-\(count)")
+                }
+                dashboard.report = original
+                window.setContentSize(.init(width: 1160, height: 812))
                 dashboard.render()
                 pump()
+            case .replay:
+                let player = dashboard.player!
+                let slider = descendants(NSSlider.self, in: player).first!
+                let play = descendants(ActionButton.self, in: player).first { $0.keyEquivalent == " " }!
+                let speed = descendants(Choice.self, in: player).first!
+                func shortcut(_ key: String, code: UInt16) {
+                    let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                        windowNumber: window.windowNumber, context: nil, characters: key,
+                        charactersIgnoringModifiers: key, isARepeat: false, keyCode: code)!
+                    precondition(window.performKeyEquivalent(with: event))
+                }
+                func waitForSample(_ index: Int) {
+                    let limit = Date().addingTimeInterval(5)
+                    while (player.index != index || dashboard.replayRequest != nil) && Date() < limit { pump(0.02) }
+                    precondition(player.index == index && dashboard.replayRequest == nil)
+                    precondition(contains(player, title: Fmt.date(dashboard.report.rows[index].date, "HH:mm:ss")))
+                }
+                func seek(_ index: Int) {
+                    slider.doubleValue = Double(index)
+                    slider.sendAction(slider.action, to: slider.target)
+                }
+                let last = dashboard.report.rows.count - 1
+                precondition(player.index == last && contains(player, title: "Codex 前台 32 秒"))
+                window.setContentSize(.init(width: 1580, height: 812))
+                pump()
+                let groups = descendants(CardPair.self, in: player.details)
+                precondition(groups.count == 2 && groups.allSatisfy(\.isSideBySide))
+                for list in descendants(DiaryTable.self, in: player.details) {
+                    precondition(list.documentView!.bounds.width <= list.contentSize.width + 1)
+                }
+                try snapshot("replay-wide")
+                window.setContentSize(.init(width: 1160, height: 812))
+                pump()
+                precondition(groups[0].isSideBySide && !groups[1].isSideBySide)
+                dashboard.scroll.contentView.scroll(to: NSPoint(x: 0, y: 88))
+                dashboard.scroll.reflectScrolledClipView(dashboard.scroll.contentView)
+                pump()
+                checkToolbar()
+                try Writer.png(window.contentView!.superview!).write(to: out.appendingPathComponent("scrolled.png"))
+                dashboard.scroll.contentView.scroll(to: NSPoint(x: 0, y: -dashboard.scroll.contentInsets.top))
+                button("沉浸回放")!.performClick(nil)
+                pump()
+                precondition(player.isImmersive && player.bounds.height > 500 && player.details.superview == nil)
+                precondition(slider.convert(slider.bounds, to: player).maxY < 110)
+                try snapshot("immersive")
+                speed.selectItem(at: 2)
+                speed.sendAction(speed.action, to: speed.target)
+                play.performClick(nil)
+                waitForSample(0)
+                precondition(player.isPlaying)
+                waitForSample(1)
+                shortcut(" ", code: 49)
+                precondition(!player.isPlaying && player.details.arrangedSubviews.isEmpty)
+                shortcut("\u{1b}", code: 53)
+                pump()
+                precondition(!player.isImmersive && player.details.superview != nil && player.index == 1)
+                precondition(contains(player.details, title: "测试事件"))
+                let step = descendants(ActionButton.self, in: player).first { $0.toolTip == "下一次采样" }!
+                step.performClick(nil)
+                waitForSample(2)
+                seek(8)
+                seek(27)
+                seek(last - 1)
+                waitForSample(last - 1)
+                play.performClick(nil)
+                waitForSample(last)
+                precondition(!player.isPlaying)
+                play.performClick(nil)
+                seek(4)
+                waitForSample(4)
+                precondition(!player.isPlaying)
+                play.performClick(nil)
+                waitForPage("时间回溯") { dashboard.select(.yesterday) }
+                precondition(!player.isPlaying && dashboard.player == nil && contains(dashboard.page, title: "暂无采样"))
+                waitForPage("时间回溯") { dashboard.select(.today) }
+            case .keyboard: try checkDetail(.keys)
+            case .memory: try checkDetail(.swap)
+            case .performance: try checkDetail(.sensors)
+            case .battery: try checkDetail(.charging)
+            case .apps:
+                precondition(!dashboard.showSystem && button("选择文件夹…") == nil)
+                try checkDetail(.folder)
+            case .settings:
+                let pairs = descendants(CardPair.self, in: dashboard.page)
+                precondition(pairs.count == 2 && pairs.allSatisfy(\.isSideBySide))
+                precondition(pairs.allSatisfy { $0.subviews.allSatisfy { $0.frame.minY == 0 } })
+                precondition(descendants(NSBox.self, in: shell.sidebar.view).contains { $0.boxType == .separator })
+                window.setContentSize(.init(width: 952, height: 812))
+                pump()
+                precondition(pairs.allSatisfy(\.isSideBySide))
+                try snapshot("settings-medium")
+                window.setContentSize(.init(width: 866, height: 585))
+                pump()
+                precondition(pairs.allSatisfy { !$0.isSideBySide })
+                window.setContentSize(.init(width: 1160, height: 812))
+                pump()
+                precondition(pairs.allSatisfy(\.isSideBySide))
+                let original = recorder.preferences
+                var enabled = original
+                enabled.enabled.insert(.keyboard)
+                recorder.update(enabled)
+                dashboard.render()
+                window.setContentSize(.init(width: 1002, height: 812))
+                pump()
+                precondition(button("输入监控设置…")?.isHidden == false)
+                try snapshot("settings-keyboard")
+                recorder.update(original)
+                dashboard.render()
+                window.setContentSize(.init(width: 1160, height: 812))
+                precondition(button("清除所选日期…") == nil && button("保存名单") == nil)
+                func frequency() -> NSSegmentedControl {
+                    descendants(NSSegmentedControl.self, in: dashboard.page).first {
+                        $0.segmentCount == 3 && $0.label(forSegment: 1) == "标准"
+                    }!
+                }
+                precondition(frequency().selectedSegment == 1)
+                for index in [2, 0, 1] {
+                    let control = frequency()
+                    let level = SamplingLevel.allCases[index]
+                    precondition(control.label(forSegment: index) == level.title)
+                    control.selectedSegment = index
+                    control.sendAction(control.action, to: control.target)
+                    precondition(Preferences(prefs).samplingLevel == level && frequency().selectedSegment == index)
+                    pump()
+                    let help = descendants(ActionButton.self, in: dashboard.page).first { $0.toolTip == "如何选择采样频率" }!
+                    let options = frequency()
+                    precondition(help.superview === options.superview && help.frame.minX >= options.frame.maxX)
+                    help.performClick(nil)
+                    pump(0.3)
+                    let popover = app.windows.first {
+                        $0.isVisible && $0.contentView.map { contains($0, title: "如何选择采样频率") } == true
+                    }
+                    guard let content = popover?.contentView else { preconditionFailure("未显示采样频率说明") }
+                    for count in [12, 60, 240] {
+                        precondition(contains(content, title: "每小时 \(count) 次"))
+                    }
+                    for value in ["0.010%", "0.037%", "0.117%", "−72%", "−71%", "+219%", "+66%"] {
+                        precondition(contains(content, title: value))
+                    }
+                    precondition(contains(content, title: "增减幅度相对标准档"))
+                    let current = descendants(NSTextField.self, in: content).filter {
+                        $0.accessibilityLabel()?.contains("当前选中") == true
+                    }
+                    precondition(current.count == 1 && current[0].stringValue.hasPrefix(level.title))
+                    // The system popover material is composited outside the view hierarchy.
+                    // Give the exported test image a light backing for its dark text.
+                    let backdrop = NSBox(frame: content.bounds)
+                    backdrop.boxType = .custom
+                    backdrop.borderWidth = 0
+                    backdrop.fillColor = .windowBackgroundColor
+                    content.addSubview(backdrop, positioned: .below, relativeTo: nil)
+                    try Writer.png(content).write(to: out.appendingPathComponent("sampling-\(level.rawValue).png"))
+                    backdrop.removeFromSuperview()
+                    help.performClick(nil)
+                    pump()
+                }
+                try checkDetail(.data)
+                try checkDetail(.rules)
+            case .compare: try checkDetail(.comparison)
+            case .network:
+                let choice = descendants(Choice.self, in: dashboard.page).first { $0.itemTitles.contains("错误与丢包") }!
+                choice.selectItem(withTitle: "错误与丢包")
+                choice.sendAction(choice.action, to: choice.target)
+                precondition(dashboard.interfaceErrors)
+                try snapshot("interface-errors")
+            case .events:
+                let filters = descendants(NSSegmentedControl.self, in: dashboard.page).first!
+                filters.selectedSegment = 1
+                filters.sendAction(filters.action, to: filters.target)
+                precondition(contains(dashboard.page, title: "没有需要关注"))
+                let sample = Frame(machine: "local", date: now, origin: .event,
+                                   event: DiaryEvent("内存压力升高", "偏高", warning: true))
+                dashboard.report.events.insert(sample, at: 0)
+                dashboard.render()
+                precondition(contains(dashboard.page, title: "内存压力升高") && !contains(dashboard.page, title: "测试事件"))
+                try snapshot("warnings")
+                let activity = descendants(NSSegmentedControl.self, in: dashboard.page).first!
+                activity.selectedSegment = 3
+                waitForPage("事件日记") { activity.sendAction(activity.action, to: activity.target) }
+                precondition(contains(dashboard.page, title: "随采样保存"))
+                try snapshot("activity")
+            default: break
+            }
+            if section == .disks {
+                button("详情")!.performClick(nil)
+                pump()
+                precondition(dashboard.driveID == "test")
+                try snapshot("drive-detail")
+                let trends = descendants(Choice.self, in: dashboard.page).first { $0.itemTitles.contains("剩余寿命") }!
+                trends.selectItem(withTitle: "剩余寿命")
+                trends.sendAction(trends.action, to: trends.target)
+                precondition(descendants(Trend.self, in: dashboard.page).first?.series.first?.metric == .health)
+                button("整机")!.performClick(nil)
+                precondition(dashboard.driveID == nil)
             }
             if section == .apps {
+                let help = descendants(ActionButton.self, in: dashboard.page).first { $0.toolTip == "统计说明" }!
+                help.performClick(nil)
+                pump(0.3)
+                let popover = app.windows.first { window in
+                    guard window.isVisible, let content = window.contentView else { return false }
+                    return contains(content, title: "PowerLog")
+                }
+                guard let content = popover?.contentView else { preconditionFailure("统计说明未打开") }
+                precondition(content.bounds.width >= 280 && content.bounds.height > 60)
+                help.performClick(nil)
+                pump()
+                for group in [AppColumns.storage, .resources, .all, .usage] {
+                    let selector = descendants(NSSegmentedControl.self, in: dashboard.page).first!
+                    selector.selectedSegment = group.rawValue
+                    selector.sendAction(selector.action, to: selector.target)
+                    pump()
+                    let table = descendants(DiaryTable.self, in: dashboard.page).first!.documentView as! NSTableView
+                    let columns = table.tableColumns.map(\.title)
+                    precondition(dashboard.appColumns == group && group.metrics.contains(dashboard.appSort))
+                    precondition(columns.contains("写入占比") == group.metrics.contains(.write))
+                    precondition(group.metrics.allSatisfy { columns.contains($0.title) })
+                    try snapshot("apps-\(group)")
+                }
+                dashboard.appFilter = "no-matching-app"
+                dashboard.render()
+                precondition(contains(dashboard.page, title: "未找到匹配"))
+                dashboard.appFilter = ""
                 dashboard.appName = "Codex"
                 dashboard.render()
                 pump()
+                try snapshot("app-detail")
             }
         }
-        window.setContentSize(.init(width: 880, height: 585))
+        dashboard.year = firstDay
+        waitForPage("年度报告") { shell.navigate(.year) }
+        precondition(contains(dashboard.page, title: "周一"))
+        try snapshot("year-weekdays")
+        waitForPage("应用日记") { button("Codex")!.performClick(nil) }
+        precondition(dashboard.appName == "Codex" && dashboard.range.start == firstDay)
+        precondition(dashboard.report.days.count == 120 && contains(dashboard.page, title: "相关进程"))
+        precondition(descendants(Trend.self, in: dashboard.page).first?.dates.count == 120)
+        button("应用列表")!.performClick(nil)
+        precondition(dashboard.appName == nil && button("文件夹活动") != nil)
+        waitForPage("应用日记") { dashboard.showApplication("Editor") }
+        precondition(dashboard.report.total.apps.values.allSatisfy { $0.name == "Editor" })
+        precondition(contains(dashboard.page, title: "相关进程") && dashboard.report.groups["Codex"] != nil)
+        button("应用列表")!.performClick(nil)
+        dashboard.year = now
+        dashboard.comparison = cal.date(byAdding: .day, value: 60, to: firstDay)!
+        dashboard.from = firstDay
+        dashboard.to = cal.date(byAdding: .day, value: 119, to: firstDay)!
+        waitForPage("关联分析") {
+            shell.navigate(.compare)
+            dashboard.select(.custom)
+        }
+        precondition(contains(dashboard.page, title: "+100.0%"))
+        precondition(descendants(DiaryTable.self, in: dashboard.page).isEmpty)
+        try snapshot("compare-changes")
+        let navigation = descendants(NSTableView.self, in: shell.sidebar.view).first!
+        precondition(navigation.style == .sourceList && navigation.rowSizeStyle == .default)
+        let regularRowHeight = navigation.rect(ofRow: 0).height
+        window.setContentSize(.init(width: 866, height: 585))
+        try snapshot("compact-changes")
+        dashboard.from = now
+        dashboard.to = now
+        waitForPage("概览") {
+            shell.navigate(.overview)
+            dashboard.select(.today)
+        }
+        let today = dashboard.report
+        var sparse = Frame(machine: "local", date: now)
+        sparse.stats[.awake] = 0
+        sparse.stats[.active] = 0
+        sparse.stats[.cpu] = 0
+        sparse.stats[.up] = 500
+        sparse.stats[.write] = 2500
+        dashboard.report = Report([sparse])
+        dashboard.render()
+        precondition(descendants(RatioRing.self, in: dashboard.page).isEmpty)
+        precondition(descendants(Sparkline.self, in: dashboard.page).isEmpty)
+        precondition(descendants(Trend.self, in: dashboard.page).isEmpty)
+        try snapshot("single-sample")
+        let names = ["App with a very long localized name", "示例设计工具与图像处理应用", "Mail", "Safari", "Calendar"]
+        for (i, name) in names.enumerated() {
+            var app = AppUsage(name: name, process: name, system: false)
+            app.stats[.foreground] = Double(5 - i) * 1_000_000
+            sparse.include(app)
+        }
+        sparse.stats[.awake] = 15_000_000
+        sparse.stats[.active] = 13_000_000
+        sparse.stats[.clicks] = 234_567
+        sparse.stats[.keys] = 1_234_567
+        let warning = Frame(machine: "local", date: now, origin: .event,
+                            event: DiaryEvent("硬盘温度偏高", "示例硬盘", warning: true))
+        dashboard.report = Report([sparse, warning])
+        dashboard.render()
+        precondition(button("查看事件") != nil)
+        try snapshot("compact-long")
+        let longest = Metric.foreground.format(5_000_000)
+        let amount = descendants(NSTextField.self, in: dashboard.page).first { $0.stringValue == longest }!
+        precondition(amount.bounds.width >= amount.intrinsicContentSize.width)
+        dashboard.report = today
+        dashboard.render()
+        waitForPage("应用日记") { button("Codex")!.performClick(nil) }
+        precondition(dashboard.appName == "Codex")
+        button("应用列表")!.performClick(nil)
+        precondition(dashboard.appName == nil)
+        dashboard.report = Report([sparse])
+        dashboard.render()
+        try snapshot("compact-long-apps")
+        dashboard.showSystem = false
+        for section in [Section.apps, .settings, .compare, .replay, .memory, .year] {
+            waitForPage(section.title) { shell.navigate(section) }
+            pump()
+            try snapshot("compact-\(section)")
+            for list in descendants(DiaryTable.self, in: dashboard.page) {
+                let table = list.documentView as! NSTableView
+                precondition(table.bounds.width <= list.contentSize.width + 1, "表格超出可视宽度 \(section)")
+            }
+        }
         waitForPage("区间概览") {
             shell.navigate(.overview)
             dashboard.select(.custom)
         }
         try Writer.png(window.contentView!.superview!).write(to: out.appendingPathComponent("small.png"))
+        precondition(navigation.rect(ofRow: 0).height == regularRowHeight)
+        let list = navigation.enclosingScrollView!
+        let last = navigation.numberOfRows - 1
+        let lastRow = navigation.rect(ofRow: last)
+        // Small system sidebar icons may fit even at the app's minimum window height.
+        let minimumSize = window.minSize
+        if lastRow.maxY <= navigation.visibleRect.maxY {
+            window.minSize = .zero
+            window.setContentSize(.init(width: 866, height: 400))
+            pump()
+        }
+        precondition(navigation.visibleRect.minY == 0 && lastRow.maxY > navigation.visibleRect.maxY)
+        let contentOffset = dashboard.scroll.contentView.bounds.origin
+        let separator = shell.sidebar.view.subviews.compactMap { $0 as? NSBox }.first { $0.boxType == .separator }!
+        let footerEdge = separator.frame
+        let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -600, wheel2: 0, wheel3: 0)!
+        list.scrollWheel(with: NSEvent(cgEvent: wheel)!)
+        pump()
+        precondition(navigation.visibleRect.minY > 0 && lastRow.maxY <= navigation.visibleRect.maxY + 1)
+        precondition(separator.frame == footerEdge && dashboard.scroll.contentView.bounds.origin == contentOffset)
+        precondition(dashboard.section == .overview && navigation.selectedRow == 0)
+        waitForPage("关联分析") { navigation.selectRowIndexes(IndexSet(integer: last), byExtendingSelection: false) }
+        waitForPage("区间概览") { shell.navigate(.overview) }
+        precondition(navigation.selectedRow == 0 && navigation.visibleRect.minY == 0)
+        if window.minSize != minimumSize {
+            window.minSize = minimumSize
+            window.setContentSize(.init(width: 866, height: 585))
+            pump()
+        }
         try Writer.png(dashboard.page).write(to: out.appendingPathComponent("page.png"))
+        button("自定义")!.performClick(nil)
+        precondition(!dashboard.showsReport && descendants(Trend.self, in: dashboard.page).isEmpty)
+        precondition(window.toolbar?.items.contains { $0.view === shell.dates } == false)
+        try snapshot("customise")
         window.appearance = NSAppearance(named: .darkAqua)
+        button("完成")!.performClick(nil)
+        precondition(dashboard.showsReport && window.toolbar?.items.contains { $0.view === shell.dates } == true)
+        try snapshot("dark-overview")
         waitForPage("硬盘日记") { shell.navigate(.disks) }
         try Writer.png(window.contentView!.superview!).write(to: out.appendingPathComponent("dark.png"))
+        try snapshot("dark-page")
+        let day = cal.startOfDay(for: cal.date(byAdding: .day, value: -2, to: now)!)
+        let afternoon = cal.date(bySettingHour: 16, minute: 30, second: 51, of: day)!
+        try db.save([sample(afternoon)])
+        waitForPage("时间回溯") { dashboard.review(at: afternoon.addingTimeInterval(-10)) }
+        pump()
+        let single = dashboard.player!
+        precondition(descendants(NSSlider.self, in: single).isEmpty && contains(single, title: "仅有一条记录"))
+        precondition(single.source.stringValue.contains("定位 16:30:41"))
+        button("沉浸回放")!.performClick(nil)
+        pump()
+        try snapshot("immersive-compact-dark")
+        precondition(dashboard.page.bounds.height <= dashboard.view.safeAreaLayoutGuide.frame.height + 1)
+        button("退出沉浸")!.performClick(nil)
+        pump()
+        try snapshot("replay-afternoon")
+        waitForPage("键盘日记") {
+            shell.navigate(.keyboard)
+            dashboard.select(.yesterday)
+        }
+        precondition(contains(dashboard.page, title: "暂无记录"))
+        try snapshot("empty")
+        waitForPage("硬盘日记") { shell.navigate(.disks) }
         for period in Period.allCases {
             waitForPage("硬盘日记") { dashboard.select(period) }
             precondition(dashboard.period == period)
@@ -255,7 +768,7 @@ struct Checks {
         precondition(window.isVisible)
         window.close()
         delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
-        print("PASS  menu bar / open / all pages / detail views / resize / PNG / close / reopen")
+        print("PASS  menu bar / scrolling sidebar / all pages / secondary navigation / missing data / filters / adaptive cards / replay / immersion / PNG / close / reopen")
     }
 
     @MainActor static func live() throws {
@@ -270,9 +783,9 @@ struct Checks {
         let db = try DiaryStore(folder: path)
         let recorder = Recorder(defaults: prefs)
         let delegate = Application(recorder: recorder)
-        delegate.configure()
-        recorder.start()
-        delegate.openWindow()
+        prefs.removeObject(forKey: "seenWindow")
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        precondition(delegate.main?.window?.isVisible == true && prefs.bool(forKey: "seenWindow"))
         pump(3)
         recorder.sample()
         pump(2)
@@ -288,6 +801,12 @@ struct Checks {
             pump(0.5)
         }
         if CommandLine.arguments.contains("--inspect") { pump(85) }
+        // Local notifications exercise the real observers without changing system power or login state.
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification,
+                     NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            center.post(name: name, object: nil)
+        }
         recorder.togglePause()
         pump(0.5)
         precondition(recorder.paused)
@@ -298,7 +817,9 @@ struct Checks {
         delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
         let frames = try db.load(Period.today.interval())
         precondition(frames.count > 2 && frames.allSatisfy { $0.keys.isEmpty && $0.stats[.clicks] == nil })
-        print("PASS  live sampling / app lifecycle / pause and resume / disabled input modules")
+        let titles = Set(frames.compactMap { $0.event?.title })
+        precondition(titles.isSuperset(of: ["屏幕休眠", "屏幕唤醒", "会话转为非活跃", "会话恢复活跃"]))
+        print("PASS  live sampling / app lifecycle / pause and resume / disabled input modules / injected screen and session notifications")
     }
 
     @MainActor static func main() throws {
@@ -306,7 +827,23 @@ struct Checks {
             prefs.removePersistentDomain(forName: domain)
             try? fm.removeItem(at: temp)
         }
+        if let index = CommandLine.arguments.firstIndex(of: "--sampling") {
+            guard index + 1 < CommandLine.arguments.count,
+                let level = SamplingLevel(rawValue: CommandLine.arguments[index + 1])
+            else { throw DiaryError("请指定 low、standard 或 high。") }
+            try samplingCost(level)
+            return
+        }
+        if CommandLine.arguments.contains("--telemetry") {
+            try telemetry()
+            return
+        }
         try core()
+        try storageChecks()
+        try coverage()
+        try reportChecks()
+        try concurrentRead()
+        if CommandLine.arguments.contains("--performance") { try performance() }
         if CommandLine.arguments.contains("--live") { try live() }
         if let index = CommandLine.arguments.firstIndex(of: "--ui") {
             let folder = URL(fileURLWithPath: CommandLine.arguments[index + 1], isDirectory: true)

@@ -12,6 +12,7 @@ enum Writer {
             return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
         }
         let fmt = formatter
+        if !fmt.formatOptions.contains(.withFractionalSeconds) { fmt.formatOptions.insert(.withFractionalSeconds) }
         var output =
             header
             ? "\u{FEFF}"
@@ -28,7 +29,25 @@ enum Writer {
                 continue
             }
             if !row.stats.fields.isEmpty { write("machine", "", "", row.stats) }
-            for item in row.drives.values { write("drive", item.name, item.id, item.stats) }
+            for item in row.drives.values {
+                write("drive", item.name, item.id, item.stats)
+                if let status = item.smart {
+                    let last = status.succeeded.map { fmt.string(from: $0) } ?? ""
+                    write("smart", item.id, [fmt.string(from: status.checked), last, status.failure ?? "ok"].joined(separator: " | "), Values())
+                }
+            }
+            if let extra = row.telemetry {
+                for (name, stats) in extra.interfaces { write("interface", name, "", stats) }
+                let sampled = extra.thermalAt.map { fmt.string(from: $0) } ?? ""
+                for (key, reading) in extra.sensors ?? [:] {
+                    var stats = Values()
+                    stats[key.hasPrefix("F") ? .fan : (key.lowercased().hasPrefix("tg") ? .gpuTemperature : .temperature)] = reading
+                    write("sensor", key, sampled, stats)
+                }
+                if let date = extra.trafficAt {
+                    write("probe", "nettop", fmt.string(from: date) + (extra.trafficFailed == true ? " failed" : " ok"), Values())
+                }
+            }
             for app in row.apps.values { write("process", app.name, app.process, app.stats) }
             for (key, count) in row.keys {
                 var v = Values()
@@ -65,7 +84,13 @@ enum Writer {
             case 0: try write(csv([row], header: false, formatter: formatter))
             case 1:
                 if !first { try write(",") }
-                try handle.write(contentsOf: encoder.encode(row))
+                var exported = row
+                if row.event != nil {
+                    let seconds = row.date.timeIntervalSince1970
+                    exported.event?.archiveSubsecond = seconds - floor(seconds)
+                    exported.date = Date(timeIntervalSince1970: floor(seconds))
+                }
+                try handle.write(contentsOf: encoder.encode(exported))
             default:
                 for (id, item) in row.drives {
                     if firstMeasurement == nil { firstMeasurement = row.date }
@@ -99,10 +124,15 @@ enum Writer {
             if let last = rows.last(where: { $0.drives[drive.id] != nil }) {
                 lines.append("最近采样    " + Fmt.date(last.date, "yyyy-MM-dd HH:mm:ss"))
             }
+            if let status = drive.smart {
+                lines.append("SMART    " + status.summary)
+                if status.failure != nil { lines.append("健康指标仅显示区间内最后一次成功读数。") }
+            }
             for key in [
                 Metric.capacity, .health, .temperature, .warning, .lifeRead, .lifeWrite, .hours, .cycles, .unsafe,
                 .spare, .spareLimit, .mediaErrors, .errorLog, .hotMinutes, .warmMinutes, .read, .write, .errors,
-                .retries, .latency,
+                .retries, .latency, .readOps, .writeOps, .readSize, .writeSize, .iops, .readTime, .writeTime, .readDelay, .writeDelay,
+                .readErrors, .writeErrors, .readRetries, .writeRetries, .wear, .hostReads, .hostWrites, .busyMinutes,
             ] {
                 lines.append((key == .cycles ? "通电次数" : key.title) + "    " + drive.stats.text(key))
             }
@@ -115,6 +145,14 @@ enum Writer {
         guard bounds.width > 0, bounds.height > 0, bounds.width * bounds.height < 16e6,
             let image = view.bitmapImageRepForCachingDisplay(in: bounds)
         else { throw DiaryError("页面尺寸过大，请缩小范围后再导出。") }
+        func prepareTables(_ root: NSView) {
+            if let list = root as? DiaryTable {
+                list.prepareForSnapshot()
+            } else {
+                root.subviews.forEach(prepareTables)
+            }
+        }
+        if view is FlippedView { prepareTables(view) }
         view.cacheDisplay(in: bounds, to: image)
         guard let data = image.representation(using: .png, properties: [:]) else { throw DiaryError("无法生成图表。") }
         return data
@@ -169,7 +207,7 @@ extension Dashboard {
                 }
                 return
             }
-            self.recorder.work(
+            self.recorder.read(purpose: .export,
                 { store -> Void in
                     try Writer.export(store: store, range: range, machine: machine, format: index, to: url)
                 },

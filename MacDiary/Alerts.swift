@@ -2,19 +2,22 @@ import Foundation
 
 struct Alerts {
     private var last: Frame?
+    private var lastHealth = [String: Values]()
     private var thunderbolt: Set<String>?
     private var notified = [String: Date]()
-    private var budgets = [String: Double]()
+    private var budgets = [String: (start: Date, written: Double)]()
     private var calendar = Calendar.current
 
-    mutating func seed(_ frames: [Frame]) {
+    mutating func seed(_ frames: [Frame], lastLive: Frame?) {
         budgets.removeAll()
         for frame in frames { _ = spending(frame, limits: [:]) }
-        last = frames.last(where: { $0.origin == .live })
+        last = lastLive
+        lastHealth = lastLive?.drives.compactMapValues { $0.stats[.health] == nil ? nil : $0.stats } ?? [:]
     }
     mutating func resetConnections() {
         thunderbolt = nil
         last = nil
+        lastHealth.removeAll()
     }
 
     private mutating func spending(_ frame: Frame, limits: [String: Budget]) -> [DiaryEvent] {
@@ -26,10 +29,11 @@ struct Alerts {
             ]
             for (component, text, threshold) in periods {
                 let start = calendar.dateInterval(of: component, for: frame.date)!.start
-                let key = drive.id + text + String(start.timeIntervalSince1970)
-                let old = budgets[key, default: 0]
+                let key = drive.id + text
+                let prior = budgets[key]
+                let old = prior.flatMap { $0.start == start ? $0.written : nil } ?? 0
                 let sum = old + drive.stats.n(.write)
-                budgets[key] = sum
+                budgets[key] = (start, sum)
                 if threshold > 0 && old < threshold * 1e9 && sum >= threshold * 1e9 {
                     events.append(DiaryEvent("超过\(text)写入预算", drive.name + " · " + Fmt.bytes(sum), warning: true))
                 }
@@ -46,9 +50,12 @@ struct Alerts {
             thunderbolt = devices
         }
         guard prefs.enabled.contains(.events) else { return [] }
-        var result = spending(frame, limits: prefs.budgets)
+        var result = prefs.budgets.isEmpty ? [] : spending(frame, limits: prefs.budgets)
         let stats = frame.stats
-        let duration = stats.n(.awake)
+        let duration = stats[.sampleSpan] ?? stats.n(.awake)
+        if let elapsed = stats[.sampleSpan], elapsed > prefs.samplingLevel.intervals.sample * 1.8 {
+            result.append(DiaryEvent("采样延迟", "两次采样间隔 " + Fmt.time(elapsed) + "，期间仅有累计统计。"))
+        }
         if trackConnections, let previous = thunderbolt {
             for name in previous.subtracting(devices) { result.append(DiaryEvent("雷雳设备断开", name, warning: true)) }
             for name in devices.subtracting(previous) { result.append(DiaryEvent("雷雳设备已连接", name)) }
@@ -67,15 +74,24 @@ struct Alerts {
                 result.append(DiaryEvent("系统热状态变化", stats.text(.thermal), warning: true))
             }
         }
+        lastHealth = lastHealth.filter { frame.drives[$0.key] != nil }
         for (id, drive) in frame.drives {
             let v = drive.stats
-            let old = last?.drives[id]?.stats ?? Values()
+            let previous = last?.drives[id]
+            let old = lastHealth[id] ?? previous?.stats ?? Values()
+            if v[.health] != nil { lastHealth[id] = v }
             func warn(_ title: String, _ detail: String) {
                 result.append(DiaryEvent(title, drive.name + " · " + detail, warning: true))
             }
+            if let status = drive.smart, let failure = status.failure, status.succeeded != nil,
+                previous?.smart?.failure == nil {
+                warn("SMART 刷新中断", failure)
+            } else if let status = drive.smart, status.failure == nil, previous?.smart?.failure != nil {
+                result.append(DiaryEvent("SMART 已恢复", drive.name))
+            }
             if v.n(.temperature) >= 70 && old.n(.temperature) < 70 { warn("硬盘温度偏高", v.text(.temperature)) }
             if v.n(.warning) > 0 && v[.warning] != old[.warning] { warn("SMART 警告", v.text(.warning)) }
-            if v.n(.latency) > 100 && old.n(.latency) <= 100 { warn("硬盘响应变慢", v.text(.latency)) }
+            if v.n(.latency) > 100 && (previous?.stats.n(.latency) ?? 0) <= 100 { warn("硬盘响应变慢", v.text(.latency)) }
             if v.n(.errors) + v.n(.retries) > 0 { warn("磁盘读写异常", "错误 \(v.text(.errors)) · 重试 \(v.text(.retries))") }
             if let a = old[.health], let b = v[.health], b < a {
                 warn("硬盘剩余寿命下降", old.text(.health) + " → " + v.text(.health))
@@ -90,13 +106,20 @@ struct Alerts {
             if stats.n(.swapOut) / duration > 1e9 / 60 {
                 result.append(DiaryEvent("频繁换出内存", Fmt.time(duration) + "内换出 " + stats.text(.swapOut), warning: true))
             }
-            for group in frame.groups.values where group.stats.n(.write) > max(1e9, duration * 5e9 / 60) {
+            // Write spikes only need a per-name byte count. Avoid building all
+            // CPU, memory and I/O groups for every background sample.
+            var writes: [String: Double] = [:]
+            for app in frame.apps.values where app.stats.n(.write) > 0 {
+                writes[app.name, default: 0] += app.stats.n(.write)
+            }
+            for (name, bytes) in writes where bytes > max(1e9, duration * 5e9 / 60) {
                 result.append(
                     DiaryEvent(
-                        "应用写入突增", group.name + " · " + Fmt.time(duration) + "内写入 " + group.stats.text(.write),
+                        "应用写入突增", name + " · " + Fmt.time(duration) + "内写入 " + Fmt.bytes(bytes),
                         warning: true))
             }
         }
+        if !notified.isEmpty { notified = notified.filter { frame.date.timeIntervalSince($0.value) < 900 } }
         var filtered = [DiaryEvent]()
         for event in result {
             let id = event.title + (event.detail.components(separatedBy: " · ").first ?? "")

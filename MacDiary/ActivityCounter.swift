@@ -22,9 +22,13 @@ final class ActivityCounter {
     private var source: CFRunLoopSource?
     private var enabled = Set<Section>()
     private var last = ProcessInfo.processInfo.systemUptime
+    private var lastSample: TimeInterval?
     private var foreground: String?
+    private var foregroundPID: pid_t?
     private var away = false
     private var metresPerPoint = 0.00026
+    private var movement = 0.0
+    private var scrolling = 0.0
     var keyboardAvailable: Bool { tap != nil }
     private var modifiers = Set<Int64>()
 
@@ -32,8 +36,13 @@ final class ActivityCounter {
         stop()
         enabled = modules
         last = ProcessInfo.processInfo.systemUptime
-        foreground = modules.contains(.apps) ? NSWorkspace.shared.frontmostApplication?.localizedName : nil
+        lastSample = nil
+        let front = modules.contains(.apps) ? NSWorkspace.shared.frontmostApplication : nil
+        foreground = front?.localizedName
+        foregroundPID = front?.processIdentifier
         activity = Activity()
+        movement = 0
+        scrolling = 0
         if modules.contains(.keyboard) { startKeyboard() }
         if modules.contains(.mouse) {
             let id = CGMainDisplayID()
@@ -111,9 +120,9 @@ final class ActivityCounter {
         case .scrollWheel:
             let points =
                 hypot(event.scrollingDeltaX, event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 1 : 10)
-            activity.stats.add(.scroll, points * metresPerPoint)
+            scrolling += points
         default:
-            activity.stats.add(.movement, hypot(event.deltaX, event.deltaY) * metresPerPoint)
+            movement += hypot(event.deltaX, event.deltaY)
         }
     }
     private func accountTime() {
@@ -122,9 +131,13 @@ final class ActivityCounter {
         last = now
         guard !away else { return }
         activity.stats.add(.awake, elapsed)
-        let idle =
-            [CGEventType.keyDown, .mouseMoved, .leftMouseDown, .rightMouseDown, .scrollWheel, .leftMouseDragged]
-            .map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? 0
+        var idle = Double.greatestFiniteMagnitude
+        for type in [
+            CGEventType.mouseMoved, .keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel, .leftMouseDragged,
+        ] {
+            idle = min(idle, CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: type))
+            if idle <= 60 { break }
+        }
         let active = min(elapsed, max(0, elapsed - max(0, idle - 60)))
         activity.stats.add(.active, active)
         if let foreground, enabled.contains(.apps) {
@@ -132,14 +145,38 @@ final class ActivityCounter {
             activity.apps[foreground, default: Values()].add(.active, active)
         }
     }
-    func switchApp(_ app: NSRunningApplication?, launch: Bool) {
+    enum Change { case launched, activated, terminated }
+    func observe(_ app: NSRunningApplication?, change: Change) {
         guard enabled.contains(.apps), let app, let name = app.localizedName else { return }
-        if launch {
+        observe(name, pid: app.processIdentifier, change: change, regular: app.activationPolicy == .regular)
+    }
+    func observe(_ name: String, pid: pid_t, change: Change, regular: Bool, at date: Date = Date()) {
+        guard enabled.contains(.apps) else { return }
+        let title: String
+        switch change {
+        case .launched:
             activity.apps[name, default: Values()].add(.launches)
-        } else {
+            guard regular else { return }
+            title = "应用启动"
+        case .terminated:
+            if pid == foregroundPID {
+                accountTime()
+                foreground = nil
+                foregroundPID = nil
+            }
+            guard regular else { return }
+            title = "应用退出"
+        case .activated:
+            guard pid != foregroundPID else { return }
             accountTime()
             foreground = name
+            foregroundPID = pid
+            guard !away else { return }
+            activity.apps[name, default: Values()].add(.switches)
+            title = "切入前台"
         }
+        // Flushed in the same SQLite transaction as the next sample.
+        if enabled.contains(.events) { activity.transitions.append((date, DiaryEvent(title, name))) }
     }
     func setAway(_ value: Bool) {
         accountTime()
@@ -148,7 +185,9 @@ final class ActivityCounter {
     }
     func take() -> Activity {
         accountTime()
-        if enabled.contains(.apps) {
+        if let lastSample, last >= lastSample { activity.stats[.sampleSpan] = last - lastSample }
+        lastSample = last
+        if enabled.contains(.apps), !enabled.isDisjoint(with: [.performance, .memory, .disks, .network]) {
             for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
                 activity.running[app.processIdentifier] = app.localizedName
             }
@@ -157,7 +196,11 @@ final class ActivityCounter {
             for metric in [Metric.keys, .shortcuts, .repeats] { activity.stats.add(metric, 0) }
         }
         if enabled.contains(.mouse) {
-            for metric in [Metric.clicks, .left, .right, .other, .movement, .scroll] { activity.stats.add(metric, 0) }
+            for metric in [Metric.clicks, .left, .right, .other] { activity.stats.add(metric, 0) }
+            activity.stats[.movement] = movement * metresPerPoint
+            activity.stats[.scroll] = scrolling * metresPerPoint
+            movement = 0
+            scrolling = 0
         }
         defer { activity = Activity() }
         return activity

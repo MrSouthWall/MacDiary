@@ -1,5 +1,22 @@
 import Foundation
 
+extension Array {
+    // Both the replay index and chart points are in chronological order.
+    func nearest(to target: Date, date: (Element) -> Date) -> Int? {
+        guard !isEmpty else { return nil }
+        var low = 0
+        var high = count
+        while low < high {
+            let middle = low + (high - low) / 2
+            if date(self[middle]) < target { low = middle + 1 } else { high = middle }
+        }
+        if low == 0 { return 0 }
+        if low == count { return count - 1 }
+        let before = target.timeIntervalSince(date(self[low - 1]))
+        return before <= date(self[low]).timeIntervalSince(target) ? low - 1 : low
+    }
+}
+
 enum Section: Int, CaseIterable {
     case overview, keyboard, mouse, apps, disks, memory, performance, network, battery, events, replay, year, compare,
         settings
@@ -55,9 +72,24 @@ enum Metric: String, CaseIterable {
     case health, level, cycles, charging, capacity, spare, spareLimit, warning, lifeRead, lifeWrite, hours, unsafe,
         mediaErrors, errorLog, warmMinutes, hotMinutes
 
+    case userCPU, kernelCPU, niceCPU, idleCPU, renderer, tiler
+    case gpuAllocated, gpuMemory, gpuDriver, wired, internalBytes, purgeable, freeBytes, fileBacked, swapTotal
+    case pageIn, pageOut, compressedIn, compressedOut
+    case faults, packetsIn, packetsOut, errorsIn, errorsOut, drops, readOps, writeOps, readErrors, writeErrors, readRetries, writeRetries
+    case readTime, writeTime, readDelay, writeDelay
+    case iops, readSize, writeSize
+    case hostReads, hostWrites, busyMinutes, wear
+    case externalPower, voltage, amperage, batteryTemperature, fullCapacity, designCapacity, rawCapacity
+    case switches, sampleSpan
+
     enum Rule { case sum, average, last, maximum }
     var rule: Rule {
         switch self {
+        case .userCPU, .kernelCPU, .niceCPU, .idleCPU, .renderer, .tiler, .iops, .readSize, .writeSize: return .average
+        case .gpuAllocated, .gpuMemory, .gpuDriver, .wired, .internalBytes, .purgeable, .freeBytes, .fileBacked,
+            .swapTotal, .hostReads, .hostWrites, .busyMinutes, .wear, .externalPower, .voltage, .amperage,
+            .batteryTemperature, .fullCapacity, .designCapacity, .rawCapacity:
+            return .last
         case .cpu, .gpu, .latency: return .average
         case .cpuPeak, .memoryPeak, .swapPeak: return .maximum
         case .memory, .compressed, .swap, .pressure, .temperature, .gpuTemperature, .fan, .thermal, .health, .level,
@@ -70,6 +102,57 @@ enum Metric: String, CaseIterable {
 
     var title: String {
         switch self {
+        case .userCPU: return "用户态CPU"
+        case .kernelCPU: return "系统态CPU"
+        case .niceCPU: return "低优先级CPU"
+        case .idleCPU: return "空闲CPU"
+        case .renderer: return "渲染利用率"
+        case .tiler: return "分块利用率"
+        case .gpuAllocated: return "GPU已分配内存"
+        case .gpuMemory: return "GPU在用内存"
+        case .gpuDriver: return "GPU驱动内存"
+        case .wired: return "固定内存"
+        case .internalBytes: return "内部内存"
+        case .purgeable: return "可清除内存"
+        case .freeBytes: return "空闲内存"
+        case .fileBacked: return "文件映射内存"
+        case .swapTotal: return "Swap总量"
+        case .pageIn: return "页面调入"
+        case .pageOut: return "页面调出"
+        case .compressedIn: return "压缩量"
+        case .compressedOut: return "解压量"
+        case .faults: return "缺页次数"
+        case .packetsIn: return "接收包"
+        case .packetsOut: return "发送包"
+        case .errorsIn: return "接收错误"
+        case .errorsOut: return "发送错误"
+        case .drops: return "接收丢包"
+        case .readOps: return "读取次数"
+        case .writeOps: return "写入次数"
+        case .readErrors: return "读取错误"
+        case .writeErrors: return "写入错误"
+        case .readRetries: return "读取重试"
+        case .writeRetries: return "写入重试"
+        case .readTime: return "读取总耗时"
+        case .writeTime: return "写入总耗时"
+        case .readDelay: return "读取累计延迟"
+        case .writeDelay: return "写入累计延迟"
+        case .iops: return "每秒操作数"
+        case .readSize: return "平均单次读取"
+        case .writeSize: return "平均单次写入"
+        case .hostReads: return "主机读取命令"
+        case .hostWrites: return "主机写入命令"
+        case .busyMinutes: return "控制器忙碌分钟"
+        case .wear: return "已用寿命百分比"
+        case .externalPower: return "外接电源"
+        case .voltage: return "电池电压"
+        case .amperage: return "电池电流"
+        case .batteryTemperature: return "电池温度"
+        case .fullCapacity: return "满充容量"
+        case .designCapacity: return "设计容量"
+        case .rawCapacity: return "当前容量"
+        case .switches: return "切入前台次数"
+        case .sampleSpan: return "采样间隔"
         case .awake: return "使用时间"
         case .active: return "活跃时间"
         case .foreground: return "前台时间"
@@ -129,7 +212,17 @@ enum Metric: String, CaseIterable {
     func format(_ value: Double?) -> String {
         guard let n = value, n.isFinite else { return "—" }
         switch self {
-        case .awake, .active, .foreground, .ai: return Fmt.time(n)
+        case .userCPU, .kernelCPU, .niceCPU, .idleCPU, .renderer, .tiler, .wear: return Fmt.number(n) + "%"
+        case .gpuAllocated, .gpuMemory, .gpuDriver, .wired, .internalBytes, .purgeable, .freeBytes, .fileBacked, .swapTotal, .pageIn, .pageOut, .compressedIn, .compressedOut: return Fmt.bytes(n)
+        case .readTime, .writeTime, .readDelay, .writeDelay: return String(format: "%.2f ms", n)
+        case .iops: return Fmt.number(n) + " IOPS"
+        case .readSize, .writeSize: return Fmt.bytes(n)
+        case .externalPower: return n > 0 ? "已连接" : "未连接"
+        case .voltage: return Fmt.number(n) + " mV"
+        case .amperage: return Fmt.number(n) + " mA"
+        case .batteryTemperature: return Fmt.number(n) + " °C"
+        case .fullCapacity, .rawCapacity, .designCapacity: return Fmt.number(n) + " mAh"
+        case .awake, .active, .foreground, .ai, .sampleSpan: return Fmt.time(n)
         case .read, .write, .down, .up, .swapIn, .swapOut, .swap, .swapPeak, .memory, .memoryPeak, .compressed,
             .lifeRead, .lifeWrite, .capacity:
             return Fmt.bytes(n)
@@ -166,9 +259,18 @@ enum Fmt {
         return value.formatted(.number.precision(.fractionLength(0...2))) + " " + unit
     }
     static func date(_ date: Date, _ pattern: String = "MM/dd HH:mm") -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = pattern
+        let cache = Thread.current.threadDictionary
+        let key = "MacDiary.date." + pattern
+        let f: DateFormatter
+        if let cached = cache[key] as? DateFormatter {
+            f = cached
+        } else {
+            f = DateFormatter()
+            f.locale = Locale(identifier: "zh_CN")
+            f.timeZone = .autoupdatingCurrent
+            f.dateFormat = pattern
+            cache[key] = f
+        }
         return f.string(from: date)
     }
 }
@@ -193,10 +295,24 @@ struct Values: Codable, Equatable {
                 let count = "_" + name
                 let a = fields[count] ?? (self[key] == nil ? 0 : 1)
                 let b = other.fields[count] ?? 1
-                self[key] = (a * n(key) + b * value) / max(1, a + b)
+                guard a + b > 0 else { continue }
+                self[key] = (a * n(key) + b * value) / (a + b)
                 fields[count] = a + b
             }
         }
+    }
+}
+
+struct SMARTStatus: Codable {
+    var checked: Date
+    var succeeded: Date?
+    var failure: String?
+    var summary: String {
+        if let failure {
+            let last = succeeded.map { " · 上次成功 " + Fmt.date($0, "MM/dd HH:mm:ss") } ?? ""
+            return failure + last
+        }
+        return "更新于 " + Fmt.date(checked, "MM/dd HH:mm:ss")
     }
 }
 
@@ -206,6 +322,7 @@ struct Drive: Codable {
     var bsd: String
     var link: String
     var firmware: String
+    var smart: SMARTStatus?
     var stats = Values()
 }
 
@@ -221,10 +338,34 @@ struct DiaryEvent: Codable {
     var title: String
     var detail: String
     var warning: Bool
+    // Archive v1 dates are whole-second ISO strings. Preserve event order
+    // across a round trip without breaking readers of the original format.
+    var archiveSubsecond: Double?
     init(_ title: String, _ detail: String = "", warning: Bool = false) {
         self.title = title
         self.detail = detail
         self.warning = warning
+    }
+}
+
+// Optional so old databases and JSON archives decode without a migration.
+struct Telemetry: Codable {
+    var interfaces: [String: Values] = [:]
+    var sensors: [String: Double]?
+    var thermalAt: Date?
+    var trafficAt: Date?
+    var trafficFailed: Bool?
+
+    mutating func merge(_ next: Telemetry) {
+        for (name, stats) in next.interfaces { interfaces[name, default: Values()].merge(stats) }
+        if next.thermalAt != nil {
+            sensors = next.sensors
+            thermalAt = next.thermalAt
+        }
+        if next.trafficAt != nil {
+            trafficAt = next.trafficAt
+            trafficFailed = next.trafficFailed
+        }
     }
 }
 
@@ -239,15 +380,34 @@ struct Frame: Codable {
     var apps: [String: AppUsage] = [:]
     var keys: [String: Int] = [:]
     var event: DiaryEvent?
+    var telemetry: Telemetry?
     // Resolve concurrent helper processes before combining samples over time.
     var rolledApps: [String: AppUsage]?
     var loadByForegroundApp: [String: Values]?
 
+    // A new helper may have no CPU delta yet. It must never erase a
+    // simultaneous sibling's reading, whichever PID was enumerated first.
+    mutating func includeConcurrent(_ app: AppUsage) {
+        let id = app.id
+        guard var existing = apps[id] else { apps[id] = app; return }
+        var extra = app.stats
+        for key in [Metric.cpu, .memory, .memoryPeak] {
+            if let contribution = extra[key] {
+                existing.stats.add(key, contribution)
+                extra[key] = nil
+            }
+        }
+        existing.stats.merge(extra)
+        existing.system = existing.system && app.system
+        apps[id] = existing
+    }
+
     mutating func include(_ app: AppUsage) {
-        if apps[app.id] == nil { apps[app.id] = app } else { apps[app.id]?.stats.merge(app.stats) }
+        let id = app.id
+        if apps[id] == nil { apps[id] = app } else { apps[id]?.stats.merge(app.stats) }
     }
     mutating func merge(_ next: Frame) {
-        if !next.apps.isEmpty {
+        if !next.apps.isEmpty || next.rolledApps != nil {
             if rolledApps == nil { rolledApps = [:] }
             if loadByForegroundApp == nil { loadByForegroundApp = [:] }
             for (name, app) in next.groups {
@@ -272,6 +432,9 @@ struct Frame: Codable {
             }
         }
         stats.merge(next.stats)
+        if let extra = next.telemetry {
+            if telemetry == nil { telemetry = extra } else { telemetry?.merge(extra) }
+        }
         for (id, var drive) in next.drives {
             if var previous = drives[id]?.stats {
                 previous.merge(drive.stats)
@@ -284,7 +447,7 @@ struct Frame: Codable {
     }
     var groups: [String: AppUsage] {
         if let rolledApps { return rolledApps }
-        var result = [String: AppUsage]()
+        var result = [String: AppUsage](minimumCapacity: apps.count)
         for var row in apps.values {
             guard var group = result[row.name] else {
                 row.process = ""
@@ -306,6 +469,23 @@ struct Frame: Codable {
         for f in frames { total.merge(f) }
         return total
     }
+
+    // The overview and annual leaderboard only need foreground time and
+    // writes. Keep writes on days when the app was entirely in the background.
+    func summary() -> Frame {
+        var row = self
+        row.apps = [:]
+        row.loadByForegroundApp = nil
+        row.rolledApps = groups.compactMapValues { app in
+            guard app.stats.n(.foreground) > 0 || app.stats.n(.write) > 0 else { return nil }
+            var item = app
+            item.stats = Values()
+            item.stats[.foreground] = app.stats[.foreground]
+            item.stats[.write] = app.stats[.write]
+            return item
+        }
+        return row
+    }
 }
 
 struct Report {
@@ -314,6 +494,35 @@ struct Report {
     var days: [Date: Frame]
     var events: [Frame]
     var groups: [String: AppUsage]
+    // A sample's process list contributes once to the total. The charts
+    // retain the much smaller fields they use instead of every process.
+    mutating func appendSample(_ sample: Frame, section: Section, calendar: Calendar) {
+        var row = sample
+        if row.rolledApps == nil && !row.apps.isEmpty { row.rolledApps = row.groups }
+        if section != .apps { row.apps = [:] }
+        total.merge(row)
+        total.date = row.date
+        row.apps = [:]
+        row.loadByForegroundApp = nil
+        if section != .apps && section != .compare { row.rolledApps = nil }
+        rows.append(row)
+        let date = calendar.startOfDay(for: row.date)
+        if section != .compare { row.rolledApps = nil }
+        days[date, default: Frame(machine: "", date: date)].merge(row)
+    }
+    // Daily input is already bucketed. Retain per-day app data only for the
+    // two pages that drill into it. Process details are needed just in total.
+    mutating func appendDay(_ day: Frame, section: Section) {
+        var row = day
+        if section != .apps { row.apps = [:] }
+        total.merge(row)
+        total.date = row.date
+        row.apps = [:]
+        row.loadByForegroundApp = nil
+        if section != .apps && section != .compare { row.rolledApps = nil }
+        days[row.date] = row
+        rows.append(row)
+    }
     init(_ rows: [Frame], timeline: Bool = false) {
         self.rows = rows
         if timeline {
@@ -345,13 +554,65 @@ struct Budget: Codable {
     var monthly = 0.0
 }
 
+enum SamplingLevel: String, CaseIterable {
+    case low, standard, high
+
+    var title: String {
+        switch self {
+        case .low: return "低"
+        case .standard: return "标准"
+        case .high: return "高"
+        }
+    }
+
+    struct Intervals {
+        let sample, traffic, thermal, smart, diskInfo, batteryHealth: TimeInterval
+        var tolerance: TimeInterval { min(5, sample * 0.1) }
+        var sampleTime: String { time(sample) }
+        var samplesPerHour: Int { Int(3600 / sample) }
+
+        private func time(_ value: TimeInterval) -> String {
+            value < 60 ? "\(Int(value)) 秒" : "\(Int(value / 60)) 分钟"
+        }
+        var description: String {
+            return "系统与应用资源每 \(sampleTime)，应用流量每 \(time(traffic))，温度与风扇每 \(time(thermal))。"
+                + "硬盘健康每 \(time(smart))，硬盘信息每 \(time(diskInfo))，电池健康每 \(time(batteryHealth))。"
+        }
+    }
+
+    // All probes run on the same timer. Slower periods are multiples of
+    // the base interval so they do not introduce additional wakeups.
+    var intervals: Intervals {
+        switch self {
+        case .low:
+            return Intervals(sample: 300, traffic: 600, thermal: 600, smart: 900, diskInfo: 1800, batteryHealth: 3600)
+        case .standard:
+            return Intervals(sample: 60, traffic: 120, thermal: 120, smart: 300, diskInfo: 600, batteryHealth: 1800)
+        case .high:
+            return Intervals(sample: 15, traffic: 60, thermal: 30, smart: 120, diskInfo: 240, batteryHealth: 900)
+        }
+    }
+
+    init(defaults: UserDefaults) {
+        if let raw = defaults.string(forKey: "samplingLevel") {
+            self = SamplingLevel(rawValue: raw) ?? .standard
+        } else {
+            switch defaults.double(forKey: "interval") {
+            case 15, 30: self = .high
+            case 300: self = .low
+            default: self = .standard
+            }
+        }
+    }
+}
+
 struct Preferences {
     let defaults: UserDefaults
     var enabled: Set<Section>
     var budgets: [String: Budget]
     var aiNames: [String]
     var notifications: Bool
-    var interval: Double
+    var samplingLevel: SamplingLevel
     init(_ defaults: UserDefaults = .standard) {
         self.defaults = defaults
         enabled = Set(
@@ -365,8 +626,7 @@ struct Preferences {
         aiNames = (defaults.string(forKey: "ai") ?? "Codex,ChatGPT,Claude,Cursor,Antigravity,Copilot,DeepSeek,Gemini")
             .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         notifications = defaults.bool(forKey: "notifications")
-        interval = defaults.double(forKey: "interval")
-        if ![15, 30, 60, 300].contains(interval) { interval = 60 }
+        samplingLevel = SamplingLevel(defaults: defaults)
     }
     func isAI(_ app: String) -> Bool { aiNames.contains { app.localizedCaseInsensitiveContains($0) } }
     func save() {
@@ -374,7 +634,7 @@ struct Preferences {
         defaults.set(try? JSONEncoder().encode(budgets), forKey: "budgets")
         defaults.set(aiNames.joined(separator: ","), forKey: "ai")
         defaults.set(notifications, forKey: "notifications")
-        defaults.set(interval, forKey: "interval")
+        defaults.set(samplingLevel.rawValue, forKey: "samplingLevel")
     }
     static func identity(_ defaults: UserDefaults = .standard) -> String {
         if let id = defaults.string(forKey: "device") { return id }

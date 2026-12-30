@@ -1,10 +1,21 @@
 import AppKit
 
 final class Dashboard: NSViewController {
+    enum Detail: String {
+        case keys = "键位明细"
+        case sensors = "温度与风扇"
+        case swap = "内存交换"
+        case charging = "充电记录"
+        case folder = "文件夹活动"
+        case devices = "当前雷雳设备"
+        case comparison = "对照明细"
+        case rules = "分析与写入预算"
+        case data = "数据管理"
+    }
     let recorder: Recorder
     let scroll = NSScrollView()
     let page = FlippedView()
-    let stack = UI.column([], gap: 16)
+    let stack = UI.column([], gap: UI.Space.section)
     private(set) var section: Section = .overview
     private(set) var period: Period = .today
     var from = Date()
@@ -18,27 +29,37 @@ final class Dashboard: NSViewController {
     var periodChanged: () -> Void = {}
     var driveID: String?
     var appName: String?
-    var showSystem = true
+    var pendingAppName: String?
+    var showSystem = false
     var appSort = Metric.foreground
+    var appColumns = AppColumns.usage
     var appFilter = ""
     var yearMetric = Metric.active
     var compareApp: String?
     var replayDate: Date?
     var replayIndex: Int?
-    var replayDetail: NSStackView?
-    var replayTime: NSTextField?
+    var player: ReplayPlayer?
     var trendUnit = 0
-    var trendMetric = 0
+    var trendMetric: Metric?
+    var interfaceErrors = false
+    var eventFilter = 0
+    var activityOffset = 0
+    static let activityPageSize = 200
+    private(set) var detail: Detail?
+    var parentOffset: NSPoint?
     var customising = false
     var trace: FolderTrace?
     var budgetFields = [NSTextField]()
     var budgetID: String?
+    weak var samplingStatus: NSStackView?
     var settingsStart = Date()
     var settingsEnd = Date()
     var errorText: String?
-    private var request = 0
+    private var request: Recorder.ReadRequest?
+    var replayRequest: Recorder.ReadRequest?
     private var resetScroll = true
     private var lastFetched = Date.distantPast
+    var showsReport: Bool { section != .settings && detail != .folder && detail != .devices && !customising }
     var range: DateInterval {
         if section == .year { return Calendar.current.dateInterval(of: .year, for: year)! }
         return period.interval(from: from, to: to)
@@ -53,10 +74,22 @@ final class Dashboard: NSViewController {
         view = NSView()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
-        scroll.drawsBackground = false
-        scroll.automaticallyAdjustsContentInsets = false
+        scroll.drawsBackground = true
+        scroll.backgroundColor = UI.canvas
+        scroll.automaticallyAdjustsContentInsets = true
         scroll.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(scroll)
+        // The unified toolbar can leave the space between its controls clear.
+        // Keep AppKit's titlebar material over just the scrolling content behind it.
+        let backdrop = NSVisualEffectView()
+        backdrop.material = .titlebar
+        backdrop.blendingMode = .withinWindow
+        backdrop.state = .active
+        let separator = UI.divider()
+        for child in [backdrop, separator] {
+            child.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(child)
+        }
         scroll.documentView = page
         page.translatesAutoresizingMaskIntoConstraints = false
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -64,25 +97,39 @@ final class Dashboard: NSViewController {
         NSLayoutConstraint.activate([
             scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            scroll.topAnchor.constraint(equalTo: view.topAnchor),
             scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            backdrop.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            backdrop.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            backdrop.topAnchor.constraint(equalTo: view.topAnchor),
+            backdrop.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            separator.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor),
+            separator.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor),
+            separator.bottomAnchor.constraint(equalTo: backdrop.bottomAnchor),
             page.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
             page.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
             page.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-            stack.topAnchor.constraint(equalTo: page.topAnchor, constant: 20),
-            stack.bottomAnchor.constraint(equalTo: page.bottomAnchor, constant: -30),
-            stack.leadingAnchor.constraint(equalTo: page.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: page.trailingAnchor, constant: -24),
+            stack.topAnchor.constraint(equalTo: page.topAnchor, constant: UI.Space.page),
+            stack.bottomAnchor.constraint(equalTo: page.bottomAnchor, constant: -UI.Space.page),
+            stack.leadingAnchor.constraint(equalTo: page.leadingAnchor, constant: UI.Space.page),
+            stack.trailingAnchor.constraint(equalTo: page.trailingAnchor, constant: -UI.Space.page),
         ])
     }
     func show(_ section: Section) {
         _ = view
         self.section = section
-        appName = nil
+        appName = section == .apps ? pendingAppName : nil
+        pendingAppName = nil
         appFilter = ""
         trendUnit = 0
-        trendMetric = 0
+        trendMetric = nil
+        driveID = nil
         customising = false
+        detail = nil
+        parentOffset = nil
+        eventFilter = 0
+        interfaceErrors = false
+        activityOffset = 0
         replayIndex = nil
         if section != .replay { replayDate = nil }
         if section != .apps {
@@ -94,6 +141,8 @@ final class Dashboard: NSViewController {
     }
     func select(_ period: Period) {
         self.period = period
+        activityOffset = 0
+        parentOffset = nil
         replayIndex = nil
         replayDate = nil
         resetScroll = true
@@ -102,32 +151,70 @@ final class Dashboard: NSViewController {
         reload()
     }
     func update() {
-        guard section != .settings, section != .replay, !customising, trace == nil,
+        if section == .settings, detail == .data, request == nil,
+            let status = samplingStatus, let frame = recorder.latest {
+            populateSamplingStatus(status, frame: frame)
+            return
+        }
+        guard request == nil, section != .settings, section != .replay, !customising, detail != .folder, trace == nil,
             !(view.window?.firstResponder is NSTextView), !scroll.contentView.inLiveResize
         else { return }
+        if range.end <= Date() || (machine != nil && machine != recorder.machine) { return }
         if range.duration > 32 * 86400 && Date().timeIntervalSince(lastFetched) < 600 { return }
         if period != .today && Date().timeIntervalSince(lastFetched) < 4 { return }
         reload()
     }
-    func reload() {
-        request += 1
-        let version = request
+    func suspend() {
+        request?.cancel()
+        request = nil
+        endReplay()
+        trace?.stop()
+        trace = nil
+        report = Report([])
+        for child in stack.arrangedSubviews { child.removeFromSuperview() }
+    }
+    private func endReplay() {
+        replayRequest?.cancel()
+        replayRequest = nil
+        player?.pause()
+        player?.onSelect = nil
+        player = nil
+    }
+    func reload(afterSample: Bool = false) {
+        request?.cancel()
+        endReplay()
         let machine = machine
         let selectedRange = range
-        let compact = selectedRange.duration > 32 * 86400 && section != .replay
-        let settings = section == .settings
-        let timeline = section == .replay
-        let hours = selectedRange.duration > 90000 || Date().timeIntervalSince(selectedRange.start) > 4 * 3600
-        recorder.work({ store -> (Report, [String: String]) in
-            var rows = [Frame]()
-            if timeline {
-                rows = try store.timeline(selectedRange, machine: machine)
-            } else if !settings {
-                rows = try store.load(selectedRange, machine: machine, compact: compact, useHours: hours)
+        let section = section
+        let selected = appName
+        let activity = section == .events && eventFilter == 3 ? activityOffset : nil
+        let annualApps = section == .apps && selectedRange.duration > 32 * 86400
+        let loading = "正在读取" + section.title + "…"
+        let monthProgress = annualApps && resetScroll ? UI.label(loading, .secondary) : nil
+        if selectedRange.duration > 32 * 86400 && trendUnit == 1 { trendUnit = 0 }
+        let hourly = trendUnit == 1
+        let lastSample = recorder.latest?.date
+        request = recorder.read(purpose: afterSample ? .refresh : .display, { [weak monthProgress] store -> (Report, [String: String]) in
+            let report: Report
+            if let activity {
+                var result = Report([])
+                result.events = try store.events(selectedRange, machine: machine, limit: Dashboard.activityPageSize + 1,
+                                                 activityOffset: activity)
+                report = result
+            } else if annualApps {
+                report = try store.applicationReport(selectedRange, machine: machine, selected: selected) { date in
+                    DispatchQueue.main.async {
+                        guard let monthProgress, monthProgress.window != nil else { return }
+                        monthProgress.stringValue = loading + "  已汇总至 " + Fmt.date(date, "yyyy 年 M 月")
+                    }
+                }
+            } else {
+                report = try store.report(selectedRange, machine: machine, section: section, hourly: hourly)
             }
-            return (Report(rows, timeline: timeline), try store.computers())
+            return (report, try store.computers())
         }) { [weak self] result in
-            guard let self, self.request == version else { return }
+            guard let self else { return }
+            self.request = nil
             switch result {
             case .success(let data):
                 self.report = data.0
@@ -139,22 +226,37 @@ final class Dashboard: NSViewController {
             }
             self.lastFetched = Date()
             self.render()
+            if self.period == .today, let latest = self.recorder.latest?.date, lastSample != latest,
+                (self.report.rows.last?.date ?? .distantPast) < latest {
+                self.update()
+            }
+        }
+        if resetScroll {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self, weak request] in
+                guard let self, let request, self.request === request else { return }
+                for child in self.stack.arrangedSubviews { child.removeFromSuperview() }
+                let progress = NSProgressIndicator()
+                progress.style = .spinning
+                progress.controlSize = .small
+                progress.startAnimation(nil)
+                self.add(UI.row([progress, monthProgress ?? UI.label(loading, .secondary), UI.space()]))
+                self.scroll.contentView.scroll(to: self.pageStart)
+            }
         }
     }
+    // With a full-height scroll view, the first screen starts above document zero.
+    private var pageStart: NSPoint { NSPoint(x: 0, y: -scroll.contentInsets.top) }
+
     func render(top: Bool = false) {
-        let offset = top || resetScroll ? NSPoint.zero : scroll.contentView.bounds.origin
+        let offset = top || resetScroll ? pageStart : scroll.contentView.bounds.origin
         resetScroll = false
         trace?.stop()
         trace = nil
-        replayDetail = nil
-        replayTime = nil
+        endReplay()
         for view in stack.arrangedSubviews { view.removeFromSuperview() }
         header()
         if let error = errorText ?? recorder.failure {
             add(UI.empty("记录不可用 · " + error, icon: "exclamationmark.triangle"))
-        }
-        if section != .settings, Section.modules.contains(section), !recorder.preferences.enabled.contains(section) {
-            add(UI.row([UI.note("此模块已关闭，仍可查看历史记录。"), UI.space(), jump("前往设置", .settings)]))
         }
         switch section {
         case .overview: overview()
@@ -167,11 +269,59 @@ final class Dashboard: NSViewController {
         case .compare: compare()
         case .settings: settings()
         }
-        view.layoutSubtreeIfNeeded()
-        scroll.contentView.scroll(to: offset)
-        scroll.reflectScrolledClipView(scroll.contentView)
+        if offset != pageStart { view.layoutSubtreeIfNeeded() }
+        if scroll.contentView.bounds.origin != offset {
+            scroll.contentView.scroll(to: offset)
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
     }
     func add(_ child: NSView) { UI.append(child, to: stack) }
+    func showApplication(_ name: String) {
+        parentOffset = scroll.contentView.bounds.origin
+        appName = name
+        trendMetric = nil
+        if range.duration > 32 * 86400 {
+            resetScroll = true
+            reload()
+        } else {
+            render(top: true)
+        }
+    }
+    func openDetail(_ detail: Detail) {
+        parentOffset = scroll.contentView.bounds.origin
+        self.detail = detail
+        periodChanged()
+        render(top: true)
+    }
+    func showSettings(_ detail: Detail) {
+        navigate(.settings)
+        self.detail = detail
+    }
+    func detailLink(_ detail: Detail) -> NSButton {
+        UI.link(detail.rawValue) { [weak self] in self?.openDetail(detail) }
+    }
+    func returnToParent() {
+        detail = nil
+        customising = false
+        appName = nil
+        trendMetric = nil
+        if section == .disks { driveID = nil }
+        periodChanged()
+        render(top: true)
+        if let parentOffset {
+            if parentOffset != pageStart { view.layoutSubtreeIfNeeded() }
+            scroll.contentView.scroll(to: parentOffset)
+            scroll.reflectScrolledClipView(scroll.contentView)
+            self.parentOffset = nil
+        }
+    }
+    func backButton(_ title: String) -> NSButton {
+        let back = ActionButton(title, icon: "chevron.left") { [weak self] in self?.returnToParent() }
+        back.keyEquivalent = "["
+        back.keyEquivalentModifierMask = .command
+        back.setAccessibilityLabel("返回" + title)
+        return back
+    }
     func jump(_ title: String, _ section: Section) -> NSButton {
         ActionButton(title) { [weak self] in self?.navigate(section) }
     }
@@ -184,18 +334,38 @@ final class Dashboard: NSViewController {
         } else {
             title = section.title
         }
-        let heading = UI.label(title, size: 27, weight: .bold)
-        let start = period == .all ? report.rows.first?.date ?? Date() : range.start
-        let end = range.end.addingTimeInterval(-1)
-        var subtitle =
-            Calendar.current.isDate(start, inSameDayAs: end)
-            ? Fmt.date(start, "yyyy 年 M 月 d 日    EEEE")
-            : Fmt.date(start, "yyyy 年 M 月 d 日") + "  –  " + Fmt.date(end, "yyyy 年 M 月 d 日")
-        if section == .settings { subtitle = "记录偏好、隐私与本地数据" }
-        if section == .year { subtitle = "共记录 \(report.days.count) 天" }
-        if recorder.paused { subtitle += "    ·    已暂停" }
-        let headingGroup = UI.column([heading, UI.label(subtitle, size: 12, color: .secondaryLabelColor)], gap: 5)
-        var children: [NSView] = [headingGroup, UI.space()]
+        let heading = UI.label(customising ? "自定义概览" : detail?.rawValue ?? title, .page)
+        let titleRow = UI.row([])
+        if detail != nil { titleRow.addArrangedSubview(backButton(section.title)) }
+        titleRow.addArrangedSubview(heading)
+        if showsReport, let help = section.statisticsHelp { titleRow.addArrangedSubview(UI.info(help)) }
+        titleRow.addArrangedSubview(UI.space())
+        var headerViews: [NSView] = [titleRow]
+        if section == .year {
+            headerViews.append(UI.label("已记录 \(report.days.count) 天", .secondary))
+        } else if showsReport {
+            if period == .custom {
+                let start = DayPicker(from) { [weak self] date in
+                    self?.from = date
+                    self?.select(.custom)
+                }
+                let end = DayPicker(to) { [weak self] date in
+                    self?.to = date
+                    self?.select(.custom)
+                }
+                start.setAccessibilityLabel("开始日期")
+                end.setAccessibilityLabel("结束日期")
+                headerViews.append(UI.row([start, UI.label("至", .secondary), end, UI.space()]))
+            } else if section != .replay || (period != .today && period != .yesterday) {
+                let start = period == .all ? report.rows.first?.date ?? report.events.last?.date ?? Date() : range.start
+                let end = range.end.addingTimeInterval(-1)
+                let dateText = Calendar.current.isDate(start, inSameDayAs: end)
+                    ? Fmt.date(start, "yyyy 年 M 月 d 日  EEEE")
+                    : Fmt.date(start, "yyyy 年 M 月 d 日") + "  –  " + Fmt.date(end, "yyyy 年 M 月 d 日")
+                headerViews.append(UI.label(dateText, .secondary))
+            }
+        }
+        var children: [NSView] = [UI.column(headerViews, gap: UI.Space.tight), UI.space()]
         if section == .year {
             let years = Array((2001...Calendar.current.component(.year, from: Date())).reversed())
             let picker = Choice(
@@ -206,49 +376,65 @@ final class Dashboard: NSViewController {
             }
             children.append(picker)
         }
-        if machines.count > 1 && section != .settings { children.append(machinePicker()) }
+        if machines.count > 1 && showsReport { children.append(machinePicker()) }
         if section == .overview {
             let button = ActionButton(customising ? "完成" : "自定义", icon: "slider.horizontal.3") { [weak self] in
                 self?.customising.toggle()
-                self?.render()
+                self?.periodChanged()
+                self?.render(top: true)
             }
             children.append(button)
-        }
-        add(UI.row(children))
-        if period == .custom, section != .settings, section != .year {
-            add(
-                UI.row([
-                    UI.label("从"),
-                    DayPicker(from) { [weak self] date in
-                        self?.from = date
-                        self?.reload()
-                    },
-                    UI.label("到"),
-                    DayPicker(to) { [weak self] date in
-                        self?.to = date
-                        self?.reload()
-                    }, UI.space(),
+        } else if section == .replay, !report.rows.isEmpty {
+            children.append(immersionButton())
+        } else if detail == nil && Section.modules.contains(section) {
+            let enabled = recorder.preferences.enabled.contains(section)
+            let needsAccess = section == .keyboard && enabled && !recorder.keyboardAvailable && !recorder.paused
+            if !enabled || needsAccess {
+                children.append(UI.row([
+                    UI.icon(needsAccess ? "lock.fill" : "pause.circle", 14, color: .secondaryLabelColor),
+                    UI.label(needsAccess ? "需要输入监控权限" : "记录已关闭", .secondary),
+                    jump("前往设置", .settings),
                 ]))
+            }
         }
+        add(UI.row(children, gap: UI.Space.row))
     }
     func machinePicker() -> NSView {
         let ids = machines.keys.sorted()
         let names = ids.map { id in
             id == recorder.machine ? "这台 Mac" : (machines[id] ?? "Mac") + " · " + String(id.prefix(4))
         }
-        return Choice(["全部 Mac"] + names, index: machine.flatMap { ids.firstIndex(of: $0) }.map { $0 + 1 } ?? 0) {
+        let choice = Choice(["全部 Mac"] + names, index: machine.flatMap { ids.firstIndex(of: $0) }.map { $0 + 1 } ?? 0) {
             [weak self] i in
             self?.machine = i == 0 ? nil : ids[i - 1]
+            self?.activityOffset = 0
             self?.replayIndex = nil
             self?.reload()
         }
+        choice.widthAnchor.constraint(lessThanOrEqualToConstant: 156).isActive = true
+        choice.setAccessibilityLabel("设备")
+        return choice
+    }
+
+    func trendPicker(_ options: [(String, [Metric])], values: Values, get: (Frame) -> Values) {
+        let available = options.filter { option in option.1.contains { values[$0] != nil } }
+        guard !available.isEmpty else { return }
+        let index = available.firstIndex { $0.1.first == trendMetric } ?? 0
+        let (title, keys) = available[index]
+        let choice = Choice(available.map(\.0), index: index) { [weak self] i in
+            self?.trendMetric = available[i].1.first
+            self?.render()
+        }
+        choice.setAccessibilityLabel("选择趋势指标")
+        add(chart(title, keys, unitControl: true, picker: available.count > 1 ? choice : nil, get: get))
     }
 
     func chart(
-        _ title: String, _ keys: [Metric], source: [Frame]? = nil, unitControl: Bool = false,
+        _ title: String, _ keys: [Metric], unitControl: Bool = false,
+        picker: NSView? = nil, compact: Bool = false,
         get: (Frame) -> Values = { $0.stats }
     ) -> NSView {
-        let rows = (source ?? report.rows).filter { $0.event == nil }
+        let rows = report.rows.filter { $0.event == nil }
         let span = (rows.last?.date ?? Date()).timeIntervalSince(rows.first?.date ?? Date())
         let unit = unitControl ? trendUnit : 0
         let component: Calendar.Component?
@@ -269,55 +455,117 @@ final class Dashboard: NSViewController {
         }
         let dates = points.keys.sorted()
         let values = dates.compactMap { points[$0] }
-        let colors: [NSColor] = [.systemBlue, .systemTeal, .systemOrange]
-        let series = keys.enumerated().map { i, key in
-            Trend.Series(title: key.title, metric: key, color: colors[i % 3], samples: values.map { $0[key] })
+        let colors = UI.seriesColors
+        let series = keys.enumerated().compactMap { i, key -> Trend.Series? in
+            let samples = values.map { $0[key] }
+            guard samples.contains(where: { $0 != nil }) else { return nil }
+            return Trend.Series(title: key.title, metric: key, color: colors[i % colors.count], samples: samples)
         }
-        let chart = Trend(dates: dates, series: series)
-        chart.selected = { [weak self] date in self?.review(at: date) }
-        var legend: [NSView] = []
-        for item in series {
-            legend.append(UI.icon("circle.fill", 8, color: item.color))
-            legend.append(UI.label(item.title, size: 12, color: .secondaryLabelColor))
+        var legend: [NSView] = dates.count < 2 ? [] : series.map { item in
+            var entry: [NSView] = [UI.icon("circle.fill", 8, color: item.color), UI.label(item.title, .caption)]
+            if section == .overview { entry.append(UI.label(report.total.stats.text(item.metric), .amount)) }
+            return UI.row(entry, gap: UI.Space.tight)
         }
-        if unitControl {
+        var unitPicker: Choice?
+        if unitControl && (rows.count > 1 || trendUnit != 0) {
             let control = Choice(["自动", "按小时", "按日", "按周", "按月"], index: trendUnit) { [weak self] value in
-                self?.trendUnit = value
-                self?.render()
+                guard let self else { return }
+                let changeResolution = (self.trendUnit == 1) != (value == 1)
+                self.trendUnit = value
+                if changeResolution && self.range.duration > 3 * 86400 { self.reload() } else { self.render() }
             }
             if range.duration > 32 * 86400 { control.item(at: 1)?.isEnabled = false }
-            legend.append(control)
+            control.setAccessibilityLabel("趋势时间单位")
+            if compact { unitPicker = control } else { legend.append(control) }
         }
-        return UI.card([UI.title(title, trailing: UI.row(legend, gap: 6)), chart], gap: 8)
+        let controls = UI.row(legend, gap: UI.Space.section)
+        let header = compact ? UI.title(title, trailing: unitPicker)
+            : picker.map { UI.row([$0, UI.space(), controls]) } ?? UI.title(title, trailing: legend.isEmpty ? nil : controls)
+        guard let first = dates.first else {
+            return UI.card([header, UI.label("暂无记录", .secondary)])
+        }
+        if dates.count == 1 {
+            let date = ActionButton(Fmt.date(first, section == .year ? "M 月 d 日" : "MM/dd HH:mm")) { [weak self] in self?.review(at: first) }
+            date.isBordered = false
+            date.contentTintColor = .linkColor
+            date.toolTip = "查看当天的时间回溯"
+            let readings = series.map { ($0.title, $0.metric.format($0.samples[0])) }
+            if compact { return UI.card([header, date, UI.details(readings, columns: 1)]) }
+            return UI.card([header, UI.row([date, UI.space(), UI.details(readings, columns: readings.count)])])
+        }
+        let chart = Trend(dates: dates, series: series, height: section == .overview || compact ? 144 : 180)
+        chart.selected = { [weak self] date in self?.review(at: date) }
+        if compact { return UI.card([header, UI.row([controls, UI.space()]), chart], gap: UI.Space.small) }
+        return UI.card([header, chart], gap: UI.Space.small)
+    }
+    func visit(_ section: Section, from start: Date, to end: Date) {
+        from = start
+        to = end
+        period = .custom
+        navigate(section)
     }
     func review(at date: Date) {
-        from = date
-        to = date
-        period = .custom
         replayDate = date
-        navigate(.replay)
+        visit(.replay, from: date, to: date)
+    }
+    func eventTime(_ date: Date) -> NSButton {
+        let time = ActionButton(Fmt.date(date)) { [weak self] in self?.review(at: date) }
+        time.isBordered = false
+        time.contentTintColor = .systemBlue
+        time.font = UI.Style.timestamp.font
+        time.toolTip = "回溯到 " + Fmt.date(date, "yyyy/MM/dd HH:mm:ss")
+        return time.fixed(93)
     }
     func eventList(_ events: [Frame], limited: Bool) -> NSView {
-        var content: [NSView] = [UI.title("事件时间线", symbol: "calendar", trailing: limited ? jump("全部事件", .events) : nil)]
-        if events.isEmpty { content.append(UI.note("这段时间暂无事件。")) }
-        for frame in events.prefix(limited ? 4 : 30) {
+        let all = UI.link("全部事件") { [weak self] in self?.navigate(.events) }
+        var content: [NSView] = [UI.title(limited ? "最近事件" : "事件时间线", symbol: "calendar", trailing: limited ? all : nil)]
+        if events.isEmpty { content.append(UI.label("暂无事件", .secondary)) }
+        for frame in events.prefix(limited ? 2 : 30) {
             guard let event = frame.event else { continue }
-            let time = ActionButton(Fmt.date(frame.date)) { [weak self] in self?.review(at: frame.date) }
-            time.isBordered = false
-            time.contentTintColor = .systemBlue
-            time.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            time.fixed(93)
+            let time = eventTime(frame.date)
             let icon = UI.icon(
-                event.warning ? "exclamationmark.circle.fill" : "circle.fill", event.warning ? 13 : 8,
+                event.warning ? "exclamationmark.triangle.fill" : "circle.fill", 13,
                 color: event.warning ? .systemOrange : .systemBlue)
             let detail = (machine == nil ? (machines[frame.machine] ?? "") + "  " : "") + event.detail
-            content.append(
-                UI.row(
-                    [
-                        time, icon, UI.label(event.title, weight: .medium),
-                        UI.label(detail, size: 12, color: .secondaryLabelColor), UI.space(),
-                    ], gap: 9))
+            let heading = UI.label(event.title, .emphasis)
+            if event.warning { heading.setAccessibilityLabel("需要关注，" + event.title) }
+            heading.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+            let description = UI.label(detail, .secondary)
+            description.toolTip = detail
+            content.append(UI.row([time, icon, heading, description, UI.space()], gap: UI.Space.row))
         }
         return UI.card(content)
+    }
+}
+
+private extension Section {
+    var statisticsHelp: String? {
+        switch self {
+        case .overview:
+            return "活跃占比为活跃时间占使用时间的比例。最近 60 秒内有操作的时间记为活跃。小图按各自峰值缩放，点按标题查看详情。读写量从第二次连续采样开始统计。"
+        case .keyboard:
+            return "热图按美式物理键位展示，长按连发单独计数。仅累计次数，不保存输入文本或按键顺序。"
+        case .mouse:
+            return "距离按主显示器的点距估算，包含触控板和惯性滚动。"
+        case .apps:
+            return "实时数据按进程父子关系归组，系统历史按 PowerLog 进程组估算。短时或受限进程可能遗漏。写入占比以已记录进程的总写入量计算，多核 CPU 占用可超过 100%。"
+        case .disks:
+            return "日均值只计有读写记录的日期。实体盘读写取自驱动增量，SMART 累计值从出厂起算。应用排行始终统计整机。"
+        case .performance:
+            return "温度和风扇读数取决于设备提供的传感器。热状态由 macOS 提供。"
+        case .memory:
+            return "换入、换出按虚拟内存页折算。内存页可能被压缩，不能与磁盘读写量直接相加。"
+        case .network:
+            return "整机流量来自物理网络接口，应用流量来自 nettop。短时连接可能遗漏，不记录网址或通信内容。"
+        case .battery:
+            return "健康度按满充容量和设计容量估算。充电次数按记录到的充电状态变化统计。"
+        case .events:
+            return "连接中断可能来自主动推出或物理断开。系统诊断报告时间可能晚于实际故障。"
+        case .replay:
+            return "按时间顺序逐条播放，采样间的空白会跳过。画面随记录的本地时间变化。应用名取本次采样中前台时间最长的应用。按空格播放或暂停，拖动滑块可定位。"
+        case .compare:
+            return "日均值只计算有记录的日期，分界日计入后段。同一采样区间可能包含多个前台应用，不能据此推断因果。AI 工具名单可在设置中修改。"
+        default: return nil
+        }
     }
 }

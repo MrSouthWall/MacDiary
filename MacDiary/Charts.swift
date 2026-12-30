@@ -1,7 +1,17 @@
 import AppKit
 
+extension UI {
+    static func heatScale() -> NSView {
+        let samples = (0...4).map { index in
+            icon("square.fill", 10, color: index == 0 ? .labelColor.withAlphaComponent(0.08)
+                 : .systemBlue.withAlphaComponent(0.13 + CGFloat(index) * 0.87 / 4))
+        }
+        return row([label("少", .caption), row(samples, gap: 0), label("多", .caption)], gap: Space.tight)
+    }
+}
+
 private func caption(
-    _ text: String, at point: NSPoint, size: CGFloat = 11, color: NSColor = .secondaryLabelColor, centered: Bool = false
+    _ text: String, at point: NSPoint, size: CGFloat = UI.Style.axis.font.pointSize, color: NSColor = .secondaryLabelColor, centered: Bool = false
 ) {
     let attributes: [NSAttributedString.Key: Any] = [
         .font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: .regular), .foregroundColor: color,
@@ -21,17 +31,15 @@ final class Trend: NSView {
     let series: [Series]
     var selected: ((Date) -> Void)?
     private var tracking: NSTrackingArea?
-    private var hover: Int? { didSet { needsDisplay = true } }
+    private var hover: Int? { didSet { if hover != oldValue { needsDisplay = true } } }
     private var graph: NSRect {
-        bounds.insetBy(dx: 0, dy: 4).insetBy(dx: 10, dy: 10).offsetBy(dx: 0, dy: 2).divided(
-            atDistance: 65, from: .minXEdge
-        ).remainder.insetBy(dx: 4, dy: 10)
+        NSRect(x: 80, y: 28, width: max(0, bounds.width - 96), height: max(0, bounds.height - 44))
     }
-    init(dates: [Date], series: [Series]) {
+    init(dates: [Date], series: [Series], height: CGFloat = 180) {
         self.dates = dates
         self.series = series
         super.init(frame: .zero)
-        fixed(nil, 184)
+        fixed(nil, height)
         setAccessibilityElement(true)
         setAccessibilityLabel(
             series.map { item in item.title + " 峰值 " + item.metric.format(item.samples.compactMap { $0 }.max()) }
@@ -47,17 +55,37 @@ final class Trend: NSView {
         addTrackingArea(area)
         tracking = area
     }
+    // Four equal intervals with readable ticks, including small counts and percentages.
+    static func axisMaximum(_ peak: Double, metric: Metric) -> Double {
+        if peak <= 100 && (metric == .health || metric == .level) { return 100 }
+        if peak <= 100 && peak >= 80 && (metric == .cpu || metric == .gpu) { return 100 }
+        guard peak > 0 else { return 4 }
+        let magnitude = pow(10.0, floor(log10(peak / 4)))
+        let intervals = [1.0, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]
+        let step = (intervals.first { $0 * magnitude * 4 >= peak } ?? 10) * magnitude
+        switch metric {
+        case .cpu, .gpu, .latency, .movement, .scroll, .iops, .readTime, .writeTime: return 4 * step
+        default: return 4 * ceil(step)
+        }
+    }
     private func x(_ i: Int) -> CGFloat {
         guard dates.count > 1, let first = dates.first, let last = dates.last else { return graph.midX }
         return graph.minX + dates[i].timeIntervalSince(first) / max(1, last.timeIntervalSince(first)) * graph.width
     }
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if selected != nil { addCursorRect(graph, cursor: .pointingHand) }
+    }
     override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        guard graph.contains(point) else {
+        guard graph.insetBy(dx: -4, dy: -4).contains(point) else {
             hover = nil
             return
         }
-        hover = dates.indices.min { abs(x($0) - point.x) < abs(x($1) - point.x) }
+        guard let first = dates.first, let last = dates.last, graph.width > 0 else { return }
+        let fraction = (point.x - graph.minX) / graph.width
+        let target = first.addingTimeInterval(fraction * max(1, last.timeIntervalSince(first)))
+        hover = dates.nearest(to: target) { $0 }
     }
     override func mouseExited(with event: NSEvent) { hover = nil }
     override func mouseDown(with event: NSEvent) {
@@ -73,18 +101,20 @@ final class Trend: NSView {
             caption("暂无可绘制的采样", at: NSPoint(x: bounds.midX, y: bounds.midY), size: 13, centered: true)
             return
         }
-        let scale = max(1, peak * 1.08)
         let metric = first.metric
+        let scale = Self.axisMaximum(peak, metric: metric)
         for i in 0...4 {
             let f = CGFloat(i) / 4
             let y = plot.minY + plot.height * f
             let path = NSBezierPath()
             path.move(to: NSPoint(x: plot.minX, y: y))
             path.line(to: NSPoint(x: plot.maxX, y: y))
-            path.lineWidth = 0.6
-            NSColor.separatorColor.setStroke()
+            path.lineWidth = 1
+            NSColor.labelColor.withAlphaComponent(i == 0 ? 0.14 : 0.065).setStroke()
             path.stroke()
-            caption(metric.format(scale * f), at: NSPoint(x: 1, y: y - 7), size: 10)
+            let text = metric.format(scale * f)
+            let width = (text as NSString).size(withAttributes: [.font: UI.Style.axis.font]).width
+            caption(text, at: NSPoint(x: max(0, plot.minX - width - UI.Space.row), y: y - 7))
         }
         let duration = end.timeIntervalSince(start)
         let format =
@@ -95,7 +125,7 @@ final class Trend: NSView {
             let idx = Int(round(Double(i) * Double(dates.count - 1) / Double(max(1, labels - 1))))
             let pos = min(x(idx), bounds.width - 29)
             guard pos - lastX > 55 else { continue }
-            caption(Fmt.date(dates[idx], format), at: NSPoint(x: pos, y: 1), size: 10, centered: true)
+            caption(Fmt.date(dates[idx], format), at: NSPoint(x: pos, y: 1), centered: true)
             lastX = pos
         }
         for item in series {
@@ -116,7 +146,7 @@ final class Trend: NSView {
                 .draw(in: area, angle: 90)
             item.color.setStroke()
             path.lineJoinStyle = .round
-            path.lineWidth = 2.2
+            path.lineWidth = 2
             path.stroke()
             item.color.setFill()
             for p in points where points.count <= 32 || p == b {
@@ -131,7 +161,7 @@ final class Trend: NSView {
                 x: min(bounds.width - 192, max(0, pos - 94)), y: bounds.height - 36 - CGFloat(series.count) * 18,
                 width: 190, height: 32 + CGFloat(series.count) * 18)
             NSColor.labelColor.withAlphaComponent(0.92).setFill()
-            NSBezierPath(roundedRect: box, xRadius: 10, yRadius: 10).fill()
+            NSBezierPath(roundedRect: box, xRadius: UI.Radius.control, yRadius: UI.Radius.control).fill()
             caption(
                 Fmt.date(dates[i], "M 月 d 日  HH:mm:ss"), at: .init(x: box.minX + 10, y: box.maxY - 21),
                 color: .controlBackgroundColor)
@@ -176,7 +206,7 @@ final class KeyMap: NSView {
     init(_ counts: [String: Int]) {
         self.counts = counts
         super.init(frame: .zero)
-        fixed(nil, 260)
+        fixed(nil, 252)
     }
     required init?(coder: NSCoder) { fatalError() }
     override func draw(_ dirtyRect: NSRect) {
@@ -192,14 +222,14 @@ final class KeyMap: NSView {
                 (count == 0
                     ? NSColor.quaternaryLabelColor.withAlphaComponent(0.09)
                     : NSColor.systemBlue.withAlphaComponent(0.13 + amount * 0.87)).setFill()
-                NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
+                NSBezierPath(roundedRect: rect, xRadius: UI.Radius.key, yRadius: UI.Radius.key).fill()
                 let color: NSColor = amount > 0.52 ? .white : .labelColor
                 caption(
                     title, at: NSPoint(x: rect.midX, y: rect.midY - (count > 0 ? 0 : 7)), size: 12, color: color,
                     centered: true)
                 if count > 0 {
                     let number = count < 10000 ? "\(count)" : "\(count/1000)k"
-                    caption(number, at: .init(x: rect.midX, y: rect.minY + 3), size: 9, color: color, centered: true)
+                    caption(number, at: .init(x: rect.midX, y: rect.minY + 3), size: 10, color: color, centered: true)
                 }
                 x += unit * length
             }
@@ -212,7 +242,7 @@ final class YearMap: NSView {
     private let metric: Metric
     var selected: ((Date) -> Void)?
     private var hits: [(NSRect, Date)] = []
-    var onHover: ((String) -> Void)?
+    var onHover: ((String?) -> Void)?
     private var tracking: NSTrackingArea?
     init(year: Date, days: [Date: Frame], metric: Metric) {
         self.metric = metric
@@ -238,33 +268,39 @@ final class YearMap: NSView {
         addTrackingArea(area)
         tracking = area
     }
+    override func mouseExited(with event: NSEvent) { onHover?(nil) }
     private func day(_ event: NSEvent) -> Date? {
         let point = convert(event.locationInWindow, from: nil)
         return hits.first { $0.0.contains(point) }?.1
     }
     override func mouseMoved(with event: NSEvent) {
-        guard let d = day(event), let item = dates.first(where: { $0.0 == d }) else { return }
+        guard let d = day(event), let item = dates.first(where: { $0.0 == d }) else { onHover?(nil); return }
         onHover?(Fmt.date(d, "M 月 d 日 EEEE") + "    " + metric.format(item.1))
     }
     override func mouseDown(with event: NSEvent) { if let d = day(event) { selected?(d) } }
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if selected != nil { addCursorRect(bounds.insetBy(dx: 12, dy: 12), cursor: .pointingHand) }
+    }
     override func draw(_ dirtyRect: NSRect) {
         hits.removeAll()
         let cal = Calendar.current
         let offset = (cal.component(.weekday, from: dates[0].0) + 5) % 7
-        let size = min(17, (bounds.width - 28) / CGFloat((dates.count + offset + 6) / 7))
+        let columnWidth = (bounds.width - 28) / CGFloat((dates.count + offset + 6) / 7)
+        let rowHeight = (bounds.height - 28) / 7
         let high = max(1, dates.compactMap(\.1).max() ?? 1)
         for i in [0, 2, 4, 6] {
             caption(
-                ["一", "", "三", "", "五", "", "日"][i], at: .init(x: 2, y: bounds.height - 26 - size * CGFloat(i + 1)))
+                ["一", "", "三", "", "五", "", "日"][i], at: .init(x: 2, y: bounds.height - 33 - rowHeight * (CGFloat(i) + 0.5)))
         }
         for (i, point) in dates.enumerated() {
             let week = (i + offset) / 7
             let day = (i + offset) % 7
-            let x = 25 + CGFloat(week) * size
+            let x = 25 + CGFloat(week) * columnWidth
             if cal.component(.day, from: point.0) == 1 {
                 caption("\(cal.component(.month,from:point.0))月", at: .init(x: x, y: bounds.height - 18))
             }
-            let rect = NSRect(x: x, y: bounds.height - 26 - CGFloat(day + 1) * size, width: size, height: size)
+            let rect = NSRect(x: x, y: bounds.height - 26 - CGFloat(day + 1) * rowHeight, width: columnWidth, height: rowHeight)
             let color =
                 point.1.map { NSColor.systemBlue.withAlphaComponent(0.13 + sqrt(max(0, $0) / high) * 0.87) }
                 ?? NSColor.labelColor.withAlphaComponent(0.06)

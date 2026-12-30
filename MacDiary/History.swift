@@ -40,7 +40,16 @@ struct HistoryImporter {
                 notes.append("SystemStats 读取 \(system.count) 个区间")
             } catch { notes.append("SystemStats 不可用或访问受限") }
         }
-        if enabled.contains(.events) { rows += panicEvents() }
+        if enabled.contains(.events) {
+            rows += panicEvents()
+            if enabled.contains(.apps) {
+                let folders = CrashMonitor.roots.flatMap { [$0, $0.appendingPathComponent("Retired")] }
+                var reader = CrashMonitor(since: Date(timeIntervalSince1970: 0), directories: folders)
+                let crashes = reader.poll(machine: machine, at: cutoff)
+                rows += crashes
+                notes.append("应用崩溃报告 \(crashes.count) 条")
+            }
+        }
         return (rows, notes)
     }
 
@@ -173,6 +182,17 @@ struct HistoryImporter {
                 row.stats[.swap] = s["swap_used"]
                 row.stats[.swapPeak] = s["swap_used"]
                 row.stats[.compressed] = s["compressor_page_count"].map { $0 * page }
+                row.stats[.wired] = s["wired_count"].map { $0 * page }
+                row.stats[.internalBytes] = s["internal_page_count"].map { $0 * page }
+                row.stats[.purgeable] = s["purgeable_count"].map { $0 * page }
+                row.stats[.fileBacked] = s["external_page_count"].map { $0 * page }
+                row.stats[.freeBytes] = s["free_count"].map { $0 * page }
+                row.stats[.swapTotal] = s["swap_total"]
+                row.stats[.pageIn] = delta("pageins").map { $0 * page }
+                row.stats[.pageOut] = delta("pageouts").map { $0 * page }
+                row.stats[.faults] = delta("faults")
+                row.stats[.compressedIn] = delta("compressions").map { $0 * page }
+                row.stats[.compressedOut] = delta("decompressions").map { $0 * page }
                 if let wired = s["wired_count"], let internalPages = s["internal_page_count"],
                     let compressed = s["compressor_page_count"]
                 {
@@ -214,5 +234,68 @@ struct HistoryImporter {
             }
         }
         return result
+    }
+}
+
+// Check directory metadata on existing sample ticks. Only a changed folder
+// requires enumeration. Never retain paths, stack traces or report bodies.
+struct CrashMonitor {
+    private var since: Date
+    private var revision: [URL: Date] = [:]
+    private var schedule = ProbeSchedule()
+    private let directories: [URL]
+
+    static var roots: [URL] {
+        [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DiagnosticReports"),
+         URL(fileURLWithPath: "/Library/Logs/DiagnosticReports")]
+    }
+
+    init(since: Date = Date(), directories: [URL] = CrashMonitor.roots) {
+        self.since = since
+        self.directories = directories
+    }
+
+    mutating func poll(machine: String, at date: Date, force: Bool = false) -> [Frame] {
+        guard force || schedule.due(at: date, every: 60, tolerance: 5) else { return [] }
+        var rows = [Frame]()
+        let fm = FileManager.default
+        for root in directories {
+            guard let modified = (try? fm.attributesOfItem(atPath: root.path))?[.modificationDate] as? Date,
+                modified != revision[root], modified >= since.addingTimeInterval(-1),
+                let files = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            else { continue }
+            let cutoff = max(since, revision[root]?.addingTimeInterval(-60) ?? since)
+            var retry = false
+            let fmt = DateFormatter()
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.dateFormat = "yyyy-MM-dd-HHmmss"
+            let earliest = fmt.string(from: cutoff)
+            for file in files where file.pathExtension == "ips" || file.pathExtension == "crash" {
+                let stem = file.deletingPathExtension().lastPathComponent
+                guard stem.count > 18, !stem.hasPrefix("panic-") else { continue }
+                let raw = String(stem.suffix(17)).replacingOccurrences(of: "_", with: "-")
+                guard raw >= earliest, let when = fmt.date(from: raw), when >= cutoff, when <= date else { continue }
+                var name = String(stem.dropLast(18))
+                if file.pathExtension == "ips" {
+                    guard let handle = try? FileHandle(forReadingFrom: file) else { continue }
+                    defer { try? handle.close() }
+                    guard let bytes = try? handle.read(upToCount: 4096),
+                        let header = try? JSONSerialization.jsonObject(with: bytes.prefix { $0 != 10 }) as? [String: Any]
+                    else {
+                        if date.timeIntervalSince(when) < 120 { retry = true }
+                        continue
+                    }
+                    guard ["309", "109"].contains(header["bug_type"] as? String ?? "") else { continue }
+                    name = (header["app_name"] as? String) ?? name
+                }
+                name = String((name as NSString).lastPathComponent.prefix(128))
+                guard !name.isEmpty else { continue }
+                let id = "crash-\(Int(when.timeIntervalSince1970))-\(name)"
+                rows.append(Frame(id: id, machine: machine, date: when, origin: .event,
+                                  event: DiaryEvent("应用崩溃报告", name, warning: true)))
+            }
+            if !retry { revision[root] = modified }
+        }
+        return rows
     }
 }
