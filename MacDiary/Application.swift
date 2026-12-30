@@ -38,7 +38,7 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func configure() {
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         self.status = status
-        status.button?.toolTip = "MacDiary · 电脑日记"
+        status.button?.toolTip = "MacDiary · Mac日记"
         menu.delegate = self
         let open = add("打开 MacDiary", action: #selector(openWindow), key: "o")
         open.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)

@@ -1,18 +1,32 @@
-# MacDiary · 电脑日记
+<p align="center">
+  <img src="MacDiary/Assets.xcassets/AppIcon.appiconset/MacDiary-256-1x.png" width="116" height="116" alt="Mac日记应用图标">
+</p>
 
-MacDiary 住在 Mac 菜单栏里，按时间记录你用了哪些应用，以及当时的 CPU、内存、硬盘和网络状况。哪怕卡顿早就过去了，你也能回到那一分钟，看看当时发生了什么。
+<h1 align="center">MacDiary · Mac日记</h1>
 
-**100% AI 制作** · macOS 12 及以上 · Apple 芯片与 Intel 通用
+<p align="center">
+  <img src="docs/badges/ai.svg" alt="100% AI 制作">
+  <img src="docs/badges/macos.svg" alt="macOS 12 及以上">
+  <a href="LICENSE"><img src="docs/badges/license.svg" alt="MIT + NO CLAUDE 许可证 MITNC-1.0"></a>
+</p>
 
-[**下载 MacDiary 1.0（DMG）**](https://github.com/MrSouthWall/MacDiary/releases/download/v1.0/MacDiary-1.0-Universal.dmg)　·　[所有版本](https://github.com/MrSouthWall/MacDiary/releases)　·　[使用指南](docs/Guide.md)　·　[许可证](LICENSE)
+<p align="center">在菜单栏里，给你的 Mac 记一份日记。</p>
 
-![MacDiary 今日概览，展示活跃时间、应用排行、资源趋势、硬盘健康和最近事件](docs/overview.png)
+<p align="center">
+  <a href="https://github.com/MrSouthWall/MacDiary/releases/download/v1.0/MacDiary-1.0-Universal.dmg"><strong>下载 MacDiary 1.0（DMG）</strong></a>　·
+  <a href="https://github.com/MrSouthWall/MacDiary/releases">所有版本</a>　·
+  <a href="docs/Guide.md">使用指南</a>
+</p>
 
-*图中为 MacDiary 实际窗口，使用模拟数据。*
+![Mac日记的今日概览，展示活跃时间、应用排行、资源趋势、硬盘健康和最近事件](docs/overview.png)
+
+<p align="center"><sub>Mac日记 · 今日概览，使用模拟数据展示</sub></p>
+
+Mac日记把应用使用时间和系统资源变化放在同一条时间线上。哪怕卡顿早就过去了，你也能回到那一分钟，看看当时用了哪些应用，CPU、内存和硬盘读写又发生了什么变化。
 
 ## 第一次使用
 
-打开 DMG，把 MacDiary 拖到「应用程序」，再从那里启动。首次启动会打开「今日概览」。默认每分钟记录一次，使用几分钟后就能看到趋势。
+安装包支持 macOS 12 及以上版本，Apple 芯片和 Intel 机型通用。打开 DMG，把 MacDiary 拖到「应用程序」，再从那里启动。首次启动会打开「今日概览」。默认每分钟记录一次，使用几分钟后就能看到趋势。
 
 关掉窗口后，MacDiary 会留在菜单栏继续记录。点按菜单栏里的波形图标，就能重新打开窗口、暂停记录或退出。
 
@@ -42,6 +56,6 @@ bash Tests/run.sh --ui /private/tmp/MacDiary-Views
 
 ## 许可证
 
-本项目采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)，在 MIT 风格的授权中加入了第 2 条排除条款。Anthropic、其关联方，以及为其利益运行的 Claude、Claude Code 等系统不获得授权。
+本项目采用 The Shop 发布的 [MIT + NO CLAUDE 许可证（MITNC-1.0）](https://github.com/the-shop/mitnc/blob/main/versions/MITNC-1.0/LICENSE)。第 2 条明确排除 Anthropic、其关联方、代表它们行事的人员，以及为其利益运行的 Claude、Claude Code 等系统。
 
-独立用户可为自身与 Anthropic 无关的目的选择工具。这不会赋予 Anthropic 保留、训练或评估本项目的权利。再分发时请保留许可声明和排除条款。详见 [许可证全文](LICENSE)。
+独立用户可为自身与 Anthropic 无关的目的选择工具。这不会赋予 Anthropic 保留本项目内容或将其用于训练、评估的权利。再分发时请保留许可声明和排除条款。详见[本项目许可证全文](LICENSE)。
