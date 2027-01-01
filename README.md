@@ -13,7 +13,7 @@
 <p align="center">在菜单栏里，给你的 Mac 记一份日记。</p>
 
 <p align="center">
-  <a href="https://github.com/MrSouthWall/MacDiary/releases/download/v1.2/MacDiary-1.2-Universal.dmg"><strong>下载 MacDiary 1.2（DMG）</strong></a>　·
+  <a href="https://github.com/MrSouthWall/MacDiary/releases/download/v1.2.1/MacDiary-1.2.1-Universal.dmg"><strong>下载 MacDiary 1.2.1（DMG）</strong></a>　·
   <a href="https://github.com/MrSouthWall/MacDiary/releases">所有版本</a>　·
   <a href="docs/Guide.md">使用指南</a>
 </p>

@@ -29,10 +29,18 @@ extension Checks {
         precondition(base.cpuLoad(since: base) == nil && base.cpuLoad(since: MDSystem()) == nil)
         precondition(system(0, 1000).cpuLoad(since: base) == nil)
         precondition(system(199, 401).cpuLoad(since: base)?.percent == 99)
-        let turns = [0, 5, 25, 50, 75, 99, 100].map { StatusSample.rotationPeriod(cpu: Double($0)) }
-        precondition(zip(turns, turns.dropFirst()).allSatisfy { $0 > $1 })
-        precondition(turns[0] == 24 && turns[6] == 2.4)
-        precondition(turns.allSatisfy { 1.1 / $0 < 0.5 })
+        for icon in StatusIcon.allCases {
+            let speeds = (0...100).map { 1 / icon.rotationPeriod(cpu: Double($0)) }
+            precondition(zip(speeds, speeds.dropFirst()).allSatisfy { $0 < $1 })
+            precondition(icon.rotationPeriod(cpu: 0) == 24)
+            precondition(speeds[99] > (icon == .gear ? 1.3 : 3.5))
+            precondition(icon.rotationPeriod(cpu: -1) == icon.rotationPeriod(cpu: 0))
+            precondition(icon.rotationPeriod(cpu: 101) == icon.rotationPeriod(cpu: 100))
+            let repeatsPerTurn = icon == .gear ? 8.0 : 1.0
+            for fps in [24.0, 30, 60, 120] {
+                precondition(speeds.allSatisfy { $0 * repeatsPerTurn / fps < 0.5 })
+            }
+        }
 
         let old = StatusSample(time: 20, system: base, links: [
             "en0": link(1000, 1000), "en1": link(200, 400), "en2": link(50, 50),

@@ -40,11 +40,17 @@ struct StatusSample {
         let digits = index > 0 && value < 99.95 ? "%.1f" : "%.0f"
         return String(format: digits, value) + " " + units[index]
     }
+}
 
-    static func rotationPeriod(cpu: Double) -> TimeInterval {
-        // Even at one visible frame per second, advance less than half a turn.
+extension StatusIcon {
+    func rotationPeriod(cpu: Double) -> TimeInterval {
+        // Core Animation runs between CPU samples. Even at 24 fps, advance
+        // less than half a tooth on the eight-tooth gear to avoid aliasing.
+        let peak = self == .gear ? 1.35 : 3.6
+        let idle = 1.0 / 24
         let fraction = min(100, max(0, cpu)) / 100
-        return 24 / (1 + 9 * fraction * sqrt(fraction))
+        let turnsPerSecond = idle + (peak - idle) * fraction * sqrt(fraction)
+        return 1 / turnsPerSecond
     }
 }
 
@@ -52,7 +58,6 @@ final class StatusIconView: NSView {
     // AppKit positions the view's backing layer by its corner. Own the rotating
     // layer so its anchor stays at the centre even when the menu bar relayouts.
     private let rotor = CALayer()
-    private var current: StatusIcon?
     var tint: NSColor? {
         didSet { if tint != oldValue { needsDisplay = true } }
     }
@@ -72,14 +77,12 @@ final class StatusIconView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     func show(_ icon: StatusIcon) {
-        guard current != icon else { return }
         // Swap just the mask so the current angle and sampling interval are preserved.
         let symbol = icon.image(size: 60)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         rotor.mask?.contents = symbol.cgImage(forProposedRect: nil, context: nil, hints: nil)
         CATransaction.commit()
-        current = icon
     }
 
     override var wantsUpdateLayer: Bool { true }
@@ -132,6 +135,7 @@ final class StatusIconView: NSView {
 final class StatusMeter {
     private let status: NSStatusItem
     private let iconView = StatusIconView()
+    private var icon: StatusIcon?
     private var warning = false
     private let center: NSLayoutConstraint
     private let queue = DispatchQueue(label: "MacDiary.menu", qos: .utility)
@@ -172,7 +176,11 @@ final class StatusMeter {
     func update(_ recorder: Recorder) {
         warning = recorder.warning != nil || recorder.failure != nil
         let prefs = recorder.preferences
-        iconView.show(prefs.statusIcon)
+        let iconChanged = icon != prefs.statusIcon
+        if iconChanged {
+            icon = prefs.statusIcon
+            iconView.show(prefs.statusIcon)
+        }
         let selected = prefs.statusMetric.available(in: prefs.enabled) ? prefs.statusMetric : .icon
         let performance = prefs.enabled.contains(.performance)
         let modulesChanged = enabled != prefs.enabled
@@ -184,6 +192,7 @@ final class StatusMeter {
             paused = recorder.paused
             restart(keepingReadings: panelVisible && !reset)
         } else {
+            if iconChanged { updateRotation() }
             describe()
         }
     }
@@ -226,8 +235,13 @@ final class StatusMeter {
             ? NSImage(systemSymbolName: "pause.circle", accessibilityDescription: "已暂停记录")
             : showsText ? readingImage() : nil
         describe()
-        if !keepingReadings, !paused, !away, rotates { iconView.rotate(period: StatusSample.rotationPeriod(cpu: 0)) }
+        updateRotation()
         schedule()
+    }
+
+    private func updateRotation() {
+        guard !paused, !away, rotates, let icon else { return }
+        iconView.rotate(period: icon.rotationPeriod(cpu: reading.cpu ?? 0))
     }
 
     // Share one timer with the panel. Opening it preserves the current CPU and network baselines.
@@ -289,7 +303,7 @@ final class StatusMeter {
         defer { previous = sample }
         if rotates, let previous {
             reading.cpu = sample.system.cpuLoad(since: previous.system)?.percent
-            iconView.rotate(period: StatusSample.rotationPeriod(cpu: reading.cpu ?? 0))
+            updateRotation()
         }
         reading.memory = sample.system.hasVM ? Double(sample.system.used) : nil
         reading.rates = previous.flatMap { sample.speeds(since: $0) }

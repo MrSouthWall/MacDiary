@@ -717,15 +717,15 @@ struct Checks {
                 }!
                 let iconView = statusButton.subviews.compactMap { $0 as? StatusIconView }.first!
                 let oldSpeed = rotor.speed
-                for cpu: Double in [100, 35, 97, 0, 100] {
+                for cpu: Double in [100, 35, 99, 0, 100] {
                     let before = rotor.convertTime(CACurrentMediaTime(), from: nil)
-                    let period = StatusSample.rotationPeriod(cpu: cpu)
+                    let period = original.statusIcon.rotationPeriod(cpu: cpu)
                     iconView.rotate(period: period)
                     let now = CACurrentMediaTime()
                     let after = rotor.convertTime(now, from: nil)
                     precondition(after >= before && after - before < 0.05)
-                    let step = rotor.convertTime(now + 1, from: nil) - after
-                    precondition(abs(step - 1 / period) < 0.0001 && step < 0.5)
+                    let step = rotor.convertTime(now + 1.0 / 30, from: nil) - after
+                    precondition(abs(step - 1 / (30 * period)) < 0.0001)
                 }
                 iconView.rotate(period: 1 / Double(oldSpeed))
                 let previousImage = statusButton.image
