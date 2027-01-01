@@ -96,8 +96,7 @@ final class KeySoundPlayer {
         )
     }
 
-    func playReleaseUsingPreferences(keyCode: UInt16) {
-        let configuration = KeySoundConfiguration.current
+    func playRelease(keyCode: UInt16, configuration: KeySoundConfiguration) {
         guard configuration.isEnabled, configuration.style.isMechanical else { return }
         play(
             keyCode: keyCode,

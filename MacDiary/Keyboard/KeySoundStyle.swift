@@ -136,8 +136,9 @@ nonisolated struct KeySoundConfiguration: Equatable, Sendable {
     let volume: Double
 
     @MainActor
-    static var current: Self {
-        let defaults = UserDefaults.standard
+    static var current: Self { read(from: .standard) }
+
+    static func read(from defaults: UserDefaults) -> Self {
         let style = defaults.string(forKey: KeySoundPreferences.styleStorageKey)
             .flatMap(KeySoundStyle.init(rawValue:))
             ?? KeySoundPreferences.defaultStyle

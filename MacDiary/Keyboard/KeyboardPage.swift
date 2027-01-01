@@ -4,7 +4,6 @@ import SwiftUI
 extension Dashboard {
     func keyboardPage() {
         let workspace = recorder.keyboard
-        workspace.paused = recorder.paused
         let showingSummary = workspace.showsSummary
         let source = workspace.source
         if showingSummary {
@@ -111,8 +110,10 @@ final class KeyboardPaneHost: NSView {
     let mode: KeyboardDisplayMode
     weak var card: NSView?
     private let live: Bool
+    private weak var workspace: KeyboardWorkspace?
 
     init(_ workspace: KeyboardWorkspace) {
+        self.workspace = workspace
         mode = workspace.mode
         live = workspace.mode == .live
         super.init(frame: .zero)
@@ -141,18 +142,62 @@ final class KeyboardPaneHost: NSView {
 
     // Only the live pane handles typing locally. Leave text fields, menus and shortcuts alone.
     override var acceptsFirstResponder: Bool { live }
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if live, let window {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+            endPreview()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard live, window != nil else { return }
+        NotificationCenter.default.addObserver(self, selector: #selector(endPreview),
+                                               name: NSWindow.didResignKeyNotification, object: window)
         DispatchQueue.main.async { [weak self] in
             guard let self, let window = self.window, window.attachedSheet == nil,
                   !(window.firstResponder is NSTextView) else { return }
             window.makeFirstResponder(self)
         }
     }
+    @objc private func endPreview() { workspace?.store.endLocalPreview() }
+    override func resignFirstResponder() -> Bool {
+        endPreview()
+        return super.resignFirstResponder()
+    }
+
+    private var localPreview: KeyDiaryStore? {
+        guard live, let workspace, workspace.mode == .live, !workspace.paused, !workspace.store.liveAvailable,
+              let window, window.firstResponder === self, window.attachedSheet == nil else { return nil }
+        return workspace.store
+    }
+
     override func keyDown(with event: NSEvent) {
         if !live || event.modifierFlags.contains(.command) || event.keyCode == 48 {
             super.keyDown(with: event)
+        } else if !event.isARepeat {
+            localPreview?.previewLocalKey(event.keyCode, phase: .down, caps: event.modifierFlags.contains(.capsLock))
+        }
+    }
+
+    override func keyUp(with event: NSEvent) {
+        guard let store = localPreview, store.activeLiveKeys[event.keyCode] != nil else {
+            super.keyUp(with: event)
+            return
+        }
+        store.previewLocalKey(event.keyCode, phase: .up, caps: event.modifierFlags.contains(.capsLock))
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        defer { super.flagsChanged(with: event) }
+        guard let store = localPreview else { return }
+        let code = event.keyCode
+        let caps = event.modifierFlags.contains(.capsLock)
+        if code == 57 {
+            if caps != store.isCapsLockEnabled { store.previewLocalKey(code, phase: .down, caps: caps) }
+        } else if let flag = KeyCodeResolver.modifierFlag(for: code) {
+            let pressed = event.modifierFlags.contains(flag) && store.activeLiveKeys[code] == nil
+            store.previewLocalKey(code, phase: pressed ? .down : .up, caps: caps)
         }
     }
 }
@@ -250,6 +295,7 @@ private struct VisualKeyboard: View {
                     isPlaying: store.isPlaying, keyCounts: heatmap, alignsToTop: false,
                     pixelFrame: nil, pixelColorMode: nil
                 )
+                .environment(\.keyboardPreviewStore, workspace.mode == .live && !workspace.paused ? store : nil)
                 if workspace.mode == .statistics && mouse {
                     AppleMouseStatisticsView(counts: clicks, pressedButtons: store.activeLiveMouseButtons)
                         .frame(width: 136)
@@ -302,10 +348,10 @@ private struct KeyboardControls: View {
         HStack {
             Circle().fill(store.isRecording ? Color.red : store.liveAvailable ? .green : .secondary)
                 .frame(width: 8, height: 8)
-            Text(store.liveAvailable ? (store.isRecording ? "正在录制" : "实时键盘") : (workspace.paused ? "已暂停实时键盘" : "实时键盘未开启"))
+            Text(store.liveAvailable ? (store.isRecording ? "正在录制" : "实时键盘") : (workspace.paused ? "已暂停实时键盘" : "仅本窗口"))
                 .fontWeight(.medium)
-            if store.liveAvailable {
-                Text(store.activeLiveKeySummary ?? lastPress.map { "最近按键  " + $0 } ?? "等待按键")
+            if !workspace.paused {
+                Text(store.activeLiveKeySummary ?? lastPress.map { "最近按键  " + $0 } ?? (store.liveAvailable ? "等待按键" : "按键或点按键帽试用"))
                     .foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer()
@@ -317,7 +363,14 @@ private struct KeyboardControls: View {
                 }
                 .disabled(store.loadingHistoryInfo || store.isDataTransferInProgress || store.isPlaybackVideoExportInProgress)
             } else if !workspace.paused {
-                Button("开启并检测权限") { workspace.requestAccess?() }
+                if workspace.keyboardEnabled {
+                    Text(workspace.needsInputAccess ? "全局需输入监控权限" : "全局未连接")
+                        .foregroundStyle(.secondary).font(.caption)
+                }
+                Button(!workspace.keyboardEnabled ? "开启全局统计…" : workspace.needsInputAccess ? "输入监控设置…" : "重新连接") {
+                    workspace.requestAccess?()
+                }
+                .help("全局按键和音效需要输入监控权限。授权后返回此处，若系统提示重启，请退出并重新打开 MacDiary。")
             }
         }
     }

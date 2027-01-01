@@ -17,6 +17,17 @@ private struct KeyboardHeatmapKey: EnvironmentKey {
     static let defaultValue: KeyboardHeatmap? = nil
 }
 
+private struct KeyboardPreviewKey: EnvironmentKey {
+    static let defaultValue: KeyDiaryStore? = nil
+}
+
+extension EnvironmentValues {
+    var keyboardPreviewStore: KeyDiaryStore? {
+        get { self[KeyboardPreviewKey.self] }
+        set { self[KeyboardPreviewKey.self] = newValue }
+    }
+}
+
 private extension EnvironmentValues {
     var keyboardRenderScale: CGFloat {
         get { self[KeyboardRenderScaleKey.self] }
@@ -515,6 +526,7 @@ private struct ArrowKeyPair: View {
 }
 
 private struct ArrowKeyHalfButton: View {
+    @Environment(\.keyboardPreviewStore) private var previewStore
     let key: KeyboardKey
     let count: Int
     let isActive: Bool
@@ -524,7 +536,7 @@ private struct ArrowKeyHalfButton: View {
     var body: some View {
         let heat = heatmap?.keycap(for: count)
 
-        Button(action: {}) {
+        Button(action: { if let code = key.keyCode { previewStore?.clickKeycap(code) } }) {
             KeyFace(key: key, count: count, isCompact: true, heat: heat)
         }
         .buttonStyle(ArrowKeyHalfStyle(isActive: isActive, heatmapFill: heat?.fill, pixelColor: pixelColor))
@@ -619,6 +631,7 @@ private struct ArrowKeyHalfStyle: ButtonStyle {
 }
 
 private struct KeyboardKeyButton: View {
+    @Environment(\.keyboardPreviewStore) private var previewStore
     let key: KeyboardKey
     let count: Int
     let isActive: Bool
@@ -628,7 +641,7 @@ private struct KeyboardKeyButton: View {
     var body: some View {
         let heat = heatmap?.keycap(for: count)
 
-        Button(action: {}) {
+        Button(action: { if let code = key.keyCode { previewStore?.clickKeycap(code) } }) {
             KeyFace(key: key, count: count, heat: heat)
         }
         .buttonStyle(

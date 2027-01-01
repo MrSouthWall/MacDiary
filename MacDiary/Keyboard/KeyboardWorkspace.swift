@@ -41,11 +41,13 @@ final class KeyboardWorkspace: ObservableObject {
     var showAll: (() -> Void)?
     var selectKeys: (() -> Void)?
     var adjustingPreferences = false
-    var paused = false
+    @Published var paused = false
+    @Published var keyboardEnabled = false
+    @Published var needsInputAccess = false
 
     init(defaults: UserDefaults, testing: Bool) {
         self.defaults = defaults
-        store = KeyDiaryStore(database: testing ? try! KeyDiaryDatabase(inMemory: true) : nil)
+        store = KeyDiaryStore(database: testing ? try! KeyDiaryDatabase(inMemory: true) : nil, defaults: defaults)
         recordingObserver = store.$isRecording.removeDuplicates().sink { [weak self] recording in
             if !recording { self?.stopPanel?.orderOut(nil) }
         }
@@ -110,6 +112,7 @@ final class KeyboardWorkspace: ObservableObject {
     }
 
     func suspend() {
+        store.endLocalPreview()
         if loadingStatistics { loadingStatistics = false }
         store.stopRecording()
         store.stopPlayback()

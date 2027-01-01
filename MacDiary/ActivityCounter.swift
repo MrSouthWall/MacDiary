@@ -42,7 +42,10 @@ final class ActivityCounter {
     private var metresPerPoint = 0.00026
     private var movement = 0.0
     private var scrolling = 0.0
-    var keyboardAvailable: Bool { tap != nil }
+    var keyboardAvailable: Bool {
+        guard let tap else { return false }
+        return CFMachPortIsValid(tap) && CGEvent.tapIsEnabled(tap: tap)
+    }
     var unsampledInput: Values { activity.stats }
     private var modifiers = Set<Int64>()
 
@@ -82,20 +85,26 @@ final class ActivityCounter {
     func stop() {
         if let globalMouse { NSEvent.removeMonitor(globalMouse) }
         if let localMouse { NSEvent.removeMonitor(localMouse) }
-        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-        if let tap { CFMachPortInvalidate(tap) }
         globalMouse = nil
         localMouse = nil
-        tap = nil
-        source = nil
-        modifiers.removeAll()
+        stopKeyboard()
         enabled.removeAll()
         liveChanged?(false)
     }
-    func retryKeyboard() {
-        guard enabled.contains(.keyboard), tap == nil else { return }
+    private func stopKeyboard() {
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        if let tap { CFMachPortInvalidate(tap) }
+        tap = nil
+        source = nil
+        modifiers.removeAll()
+    }
+    func retryKeyboard() -> Bool {
+        guard enabled.contains(.keyboard), !away else { return false }
+        guard !keyboardAvailable || !CGPreflightListenEventAccess() else { return false }
+        stopKeyboard()
         startKeyboard()
-        liveChanged?(keyboardAvailable && !away)
+        liveChanged?(keyboardAvailable)
+        return true
     }
     private func startKeyboard() {
         guard CGPreflightListenEventAccess() else { return }
@@ -115,8 +124,12 @@ final class ActivityCounter {
                     return Unmanaged.passUnretained(event)
                 }, userInfo: Unmanaged.passUnretained(self).toOpaque())
         else { return }
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
+            CFMachPortInvalidate(port)
+            return
+        }
         tap = port
-        source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+        self.source = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: port, enable: true)
     }
@@ -126,7 +139,7 @@ final class ActivityCounter {
             liveChanged?(false)
             if let tap, CGPreflightListenEventAccess() {
                 CGEvent.tapEnable(tap: tap, enable: true)
-                liveChanged?(!away)
+                liveChanged?(keyboardAvailable && !away)
             }
             return
         }
@@ -169,14 +182,14 @@ final class ActivityCounter {
     }
     private func mouse(_ event: NSEvent) {
         guard !away else { return }
-        if keyboardAvailable {
+        if tap != nil {
             let button: MouseButton?
             switch event.type {
             case .leftMouseDown, .leftMouseUp: button = .left
             case .rightMouseDown, .rightMouseUp: button = .right
             default: button = nil
             }
-            if let button {
+            if let button, keyboardAvailable {
                 let down = event.type == .leftMouseDown || event.type == .rightMouseDown
                 if let foreground, down {
                     if button == .left { activity.keyboardByApp[foreground, default: KeyboardSummary()].left += 1 }

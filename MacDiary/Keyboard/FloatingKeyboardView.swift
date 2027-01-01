@@ -29,6 +29,7 @@ struct FloatingKeyboardView: View {
                 pixelFrame: nil,
                 pixelColorMode: nil
             )
+            .environment(\.keyboardPreviewStore, store.liveAvailable ? store : nil)
             .offset(y: -8)
             .padding(12)
 

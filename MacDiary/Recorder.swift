@@ -21,10 +21,16 @@ final class Recorder {
     @MainActor var keyboard: KeyboardWorkspace {
         if let keyboardWorkspace { return keyboardWorkspace }
         let workspace = KeyboardWorkspace(defaults: defaults, testing: testMode)
+        updateKeyboardStatus(workspace)
         workspace.store.setLiveAvailable(keyboardAvailable && !paused && !locked && !sleeping)
         workspace.requestAccess = { [weak self] in self?.enableKeyboard() }
         keyboardWorkspace = workspace
         return workspace
+    }
+    @MainActor private func updateKeyboardStatus(_ workspace: KeyboardWorkspace) {
+        workspace.paused = paused
+        workspace.keyboardEnabled = preferences.enabled.contains(.keyboard)
+        workspace.needsInputAccess = workspace.keyboardEnabled && !testMode && !CGPreflightListenEventAccess()
     }
     @MainActor func toggleKeyboard() {
         if preferences.enabled.contains(.keyboard) {
@@ -43,16 +49,15 @@ final class Recorder {
             NSWorkspace.shared.open(url)
         }
         var prefs = preferences
-        if prefs.enabled.insert(.keyboard).inserted { update(prefs) }
-        if paused { return }
-        counter.retryKeyboard()
-        changed?()
+        if prefs.enabled.insert(.keyboard).inserted {
+            update(prefs)
+        } else {
+            retryKeyboard()
+        }
     }
     func retryKeyboard() {
-        if !paused, preferences.enabled.contains(.keyboard), !keyboardAvailable, CGPreflightListenEventAccess() {
-            counter.retryKeyboard()
-            changed?()
-        }
+        guard !testMode, !paused, !locked, !sleeping, preferences.enabled.contains(.keyboard) else { return }
+        if counter.retryKeyboard() { changed?() }
     }
     private let connections = DeviceWatch()
     private let queue = DispatchQueue(label: "MacDiary.recorder", qos: .utility)
@@ -116,7 +121,10 @@ final class Recorder {
                 if available && self.defaults.bool(forKey: KeySoundPreferences.isEnabledStorageKey) {
                     _ = self.keyboard
                 }
-                self.keyboardWorkspace?.store.setLiveAvailable(available)
+                if let workspace = self.keyboardWorkspace {
+                    self.updateKeyboardStatus(workspace)
+                    workspace.store.setLiveAvailable(available)
+                }
             }
         }
     }

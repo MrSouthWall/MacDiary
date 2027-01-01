@@ -13,7 +13,7 @@
 <p align="center">在菜单栏里，给你的 Mac 记一份日记。</p>
 
 <p align="center">
-  <a href="https://github.com/MrSouthWall/MacDiary/releases/download/v1.2.2/MacDiary-1.2.2-Universal.dmg"><strong>下载 MacDiary 1.2.2（DMG）</strong></a>　·
+  <a href="https://github.com/MrSouthWall/MacDiary/releases/download/v1.2.3/MacDiary-1.2.3-Universal.dmg"><strong>下载 MacDiary 1.2.3（DMG）</strong></a>　·
   <a href="https://github.com/MrSouthWall/MacDiary/releases">所有版本</a>　·
   <a href="docs/Guide.md">使用指南</a>
 </p>
@@ -44,7 +44,9 @@ Mac日记把应用使用时间和系统资源变化放在同一条时间线上�
 
 ![键盘日记实时模式，使用模拟输入展示 Command 和 A 同时按下的效果](docs/keyboard.png)
 
-Key Diary 的立体键盘已接入 Mac日记。拖动键盘可改变视角，切到「实时」试按组合键，或点「悬浮」让键盘跟随演示。键盘工具栏可调整高亮颜色、外观、音色和音量。「回放」可以截取时间段、变速播放和导出视频。「像素影院」把本地视频映射到键帽上。
+在「键盘日记 → 实时」中，打开喇叭后，可以用实体键盘试按，也可以点按屏幕键帽试听。当底部显示「仅本窗口」时，聚焦在实时键盘上就能试用，试按不会写入键盘统计或回放。要在其他应用中使用按键音效和高亮，请开启全局统计并允许 MacDiary 使用输入监控。
+
+拖动立体键盘可改变视角，点「悬浮」让键盘跟随演示。键盘工具栏可调整高亮颜色、外观、音色和音量。「回放」可以截取时间段、变速播放和导出视频。「像素影院」把本地视频映射到键帽上。
 
 已有 Key Diary 记录可在「键盘日记 → 数据 → 从这台 Mac 的 Key Diary 导入…」合并。核对应用沙盒和普通目录各自的记录数，勾选要合并的来源。重复导入会跳过已有记录。统计默认选中「全部来源」，在日期栏点「全部」可查看从最早一条记录开始的热图与趋势。以前导入过的记录会自动计入。详见[键盘日记使用说明](docs/Guide.md#键盘日记)。
 

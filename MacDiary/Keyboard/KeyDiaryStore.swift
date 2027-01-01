@@ -12,9 +12,13 @@ struct DataTransferNotice: Identifiable, Equatable {
 
 @MainActor
 final class KeyDiaryStore: ObservableObject {
+    private let defaults: UserDefaults
+    private var sound: KeySoundConfiguration { .read(from: defaults) }
     private var liveSound: KeySoundPlayer?
     private var playbackSound: KeySoundPlayer?
     private var capsFeedback: Task<Void, Never>?
+    private var keycapFeedback: Task<Void, Never>?
+    @Published private(set) var clickedKey: UInt16?
     let database: KeyDiaryDatabase
     var historyChanged: (() -> Void)?
     private(set) var earliestRecord: Date?
@@ -139,7 +143,8 @@ final class KeyDiaryStore: ObservableObject {
             : L10n.format("%lld小时 %lld分", Int64(hours), Int64(remainingMinutes))
     }
 
-    init(database: KeyDiaryDatabase? = nil, now: Date = .now) {
+    init(database: KeyDiaryDatabase? = nil, now: Date = .now, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         var startupError: Error?
         if let database {
             self.database = database
@@ -173,13 +178,71 @@ final class KeyDiaryStore: ObservableObject {
 
     // MacDiary owns the only event source. Ordinary samples are never replay data.
     func setLiveAvailable(_ available: Bool) {
-        capsFeedback?.cancel()
-        activeLiveKeys.removeAll()
+        clearKeyFeedback()
         activeLiveMouseButtons.removeAll()
-        liveSound?.stopAllSounds()
         liveAvailable = available
         isCapsLockEnabled = available && CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
         if !available { stopRecording() }
+    }
+
+    private func clearKeyFeedback() {
+        capsFeedback?.cancel()
+        keycapFeedback?.cancel()
+        clickedKey = nil
+        activeLiveKeys.removeAll()
+        liveSound?.stopAllSounds()
+    }
+
+    func endLocalPreview() {
+        guard !liveAvailable else { return }
+        clearKeyFeedback()
+        isCapsLockEnabled = false
+    }
+
+    // Only the focused live pane calls this. It never feeds statistics or recordings.
+    func previewLocalKey(_ code: UInt16, phase: KeyCodeResolver.KeyEventPhase, caps: Bool) {
+        guard !liveAvailable else { return }
+        showKey(code, phase: phase, caps: caps)
+    }
+
+    // Keep virtual clicks separate from held physical keys, even during a recording.
+    func clickKeycap(_ code: UInt16) {
+        keycapFeedback?.cancel()
+        clickedKey = code
+        playPress(code)
+        keycapFeedback = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.clickedKey = nil
+            self.liveSound?.playRelease(keyCode: code, configuration: self.sound)
+        }
+    }
+
+    private func playPress(_ code: UInt16) {
+        let config = sound
+        guard config.isEnabled, config.volume > 0 else { return }
+        if liveSound == nil { liveSound = KeySoundPlayer() }
+        liveSound?.play(keyCode: code, style: config.style, volume: config.volume)
+    }
+
+    private func showKey(_ code: UInt16, phase: KeyCodeResolver.KeyEventPhase, caps: Bool) {
+        if caps != isCapsLockEnabled { isCapsLockEnabled = caps }
+        if phase == .up {
+            if activeLiveKeys.removeValue(forKey: code) != nil {
+                liveSound?.playRelease(keyCode: code, configuration: sound)
+            }
+            return
+        }
+        if activeLiveKeys[code] == nil { activeLiveKeys[code] = KeyCodeResolver.label(for: code) }
+        if phase == .down { playPress(code) }
+        if code == 57 {
+            capsFeedback?.cancel()
+            capsFeedback = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled, let self else { return }
+                self.showKey(code, phase: .up, caps: self.isCapsLockEnabled)
+            }
+        }
     }
 
     func startRecording() {
@@ -198,33 +261,11 @@ final class KeyDiaryStore: ObservableObject {
 
     func receive(_ input: KeyboardInput, app: String?, bundleID: String?, at date: Date = Date()) {
         guard liveAvailable else { return }
-        let sound = KeySoundConfiguration.current
         switch input {
         case .key(let code, let phase, let caps):
-            if caps != isCapsLockEnabled { isCapsLockEnabled = caps }
-            if phase == .up {
-                if activeLiveKeys.removeValue(forKey: code) != nil && sound.isEnabled {
-                    liveSound?.playReleaseUsingPreferences(keyCode: code)
-                }
-                return
-            }
-            let label = KeyCodeResolver.label(for: code)
-            if activeLiveKeys[code] == nil { activeLiveKeys[code] = label }
-            if phase == .down, sound.isEnabled {
-                if liveSound == nil { liveSound = KeySoundPlayer() }
-                liveSound?.play(keyCode: code, style: sound.style, volume: sound.volume)
-            }
-            if code == 57 {
-                capsFeedback?.cancel()
-                capsFeedback = Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: 120_000_000)
-                    guard !Task.isCancelled else { return }
-                    self?.activeLiveKeys.removeValue(forKey: code)
-                    self?.liveSound?.playReleaseUsingPreferences(keyCode: code)
-                }
-            }
-            guard isRecording, !isDataTransferInProgress else { return }
-            append(KeyPressRecord(timestamp: date, keyCode: code, key: label,
+            showKey(code, phase: phase, caps: caps)
+            guard phase.shouldRecord, isRecording, !isDataTransferInProgress else { return }
+            append(KeyPressRecord(timestamp: date, keyCode: code, key: KeyCodeResolver.label(for: code),
                                   applicationName: app ?? "Unknown app", bundleIdentifier: bundleID))
         case .mouse(let button, let down):
             if down { activeLiveMouseButtons.insert(button) } else { activeLiveMouseButtons.remove(button) }
@@ -588,9 +629,14 @@ final class KeyDiaryStore: ObservableObject {
         }
     }
 
-    var activeLiveKeyCodes: Set<UInt16> { Set(activeLiveKeys.keys) }
+    var activeLiveKeyCodes: Set<UInt16> {
+        var codes = Set(activeLiveKeys.keys)
+        if let clickedKey { codes.insert(clickedKey) }
+        return codes
+    }
 
     var activeLiveKeySummary: String? {
+        if let clickedKey { return KeyCodeResolver.label(for: clickedKey) }
         guard !activeLiveKeys.isEmpty else { return nil }
         return activeLiveKeys
             .sorted { $0.key < $1.key }

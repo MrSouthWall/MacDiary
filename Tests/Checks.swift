@@ -564,8 +564,49 @@ struct Checks {
                 precondition(keyboard.summary.keys == ["1": 270])
                 keyboard.selectApp(nil)
                 keyboard.changeMode(.live)
+                pump(0.2)
+                let pane = keyboard.pane!
+                precondition(!store.liveAvailable && window.firstResponder === pane)
+                func localKey(_ type: NSEvent.EventType, code: UInt16 = 0, flags: NSEvent.ModifierFlags = []) {
+                    let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: 0,
+                        windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+                        isARepeat: false, keyCode: code)!
+                    window.sendEvent(event)
+                }
+                localKey(.flagsChanged, code: 56, flags: .shift)
+                localKey(.keyDown, flags: .shift)
+                precondition(store.activeLiveKeyCodes == [0, 56])
+                localKey(.flagsChanged, code: 56)
+                precondition(store.activeLiveKeyCodes == [0] && store.activeLiveKeySummary == "A")
+                store.clickKeycap(126)
+                precondition(store.activeLiveKeyCodes == [0, 126])
+                pump(0.2)
+                precondition(store.activeLiveKeyCodes == [0])
+                keyboard.keyboardEnabled = true
+                keyboard.needsInputAccess = true
+                pump()
+                try snapshot("keyboard-local")
+                keyboard.keyboardEnabled = false
+                keyboard.needsInputAccess = false
+                localKey(.keyUp)
+                precondition(store.activeLiveKeys.isEmpty)
+                localKey(.keyDown, code: 49)
+                precondition(store.activeLiveKeyCodes == [49])
+                window.makeFirstResponder(nil)
+                precondition(store.activeLiveKeyCodes.isEmpty && store.recordCount == 0)
+                window.makeFirstResponder(pane)
+                keyboard.paused = true
+                localKey(.keyDown)
+                precondition(store.activeLiveKeyCodes.isEmpty)
+                keyboard.paused = false
                 store.setLiveAvailable(true)
+                localKey(.keyDown)
+                precondition(store.activeLiveKeyCodes.isEmpty)
                 store.startRecording()
+                store.clickKeycap(125)
+                pump(0.2)
+                precondition(store.activeLiveKeyCodes.isEmpty && store.recordCount == 0)
+                print("PASS  focused keyboard preview / keycap clicks / focus loss / pause / no duplicate or recorded preview keys")
                 let time = cal.startOfDay(for: now).addingTimeInterval(18_000)
                 for (i, code) in [55, 0, 49, 48, 36, 1, 4, 5, 6, 20].enumerated() {
                     store.receive(.key(UInt16(code), .down, caps: false), app: "Notes", bundleID: "com.example",
