@@ -606,6 +606,54 @@ enum SamplingLevel: String, CaseIterable {
     }
 }
 
+enum StatusIcon: String, CaseIterable {
+    case gear = "gearshape.fill"
+    case vinyl, radar, yinYang, orbit
+
+    var title: String {
+        switch self {
+        case .gear: return "齿轮"
+        case .vinyl: return "黑胶唱片"
+        case .radar: return "雷达扫描"
+        case .yinYang: return "太极"
+        case .orbit: return "卫星轨道"
+        }
+    }
+}
+
+enum StatusMetric: String, CaseIterable {
+    case network, cpu, memory, storage, icon
+
+    var title: String {
+        switch self {
+        case .network: return "网速"
+        case .cpu: return "CPU 使用率"
+        case .memory: return "已用内存"
+        case .storage: return "启动盘可用空间"
+        case .icon: return "仅显示图标"
+        }
+    }
+
+    var module: Section? {
+        switch self {
+        case .network: return .network
+        case .cpu: return .performance
+        case .memory: return .memory
+        case .storage: return .disks
+        case .icon: return nil
+        }
+    }
+
+    func available(in enabled: Set<Section>) -> Bool {
+        module.map(enabled.contains) ?? true
+    }
+
+    func title(in enabled: Set<Section>) -> String {
+        guard let module, !enabled.contains(module) else { return title }
+        return title + "（\(module.title)已关闭）"
+    }
+}
+
 struct Preferences {
     let defaults: UserDefaults
     var enabled: Set<Section>
@@ -613,6 +661,8 @@ struct Preferences {
     var aiNames: [String]
     var notifications: Bool
     var samplingLevel: SamplingLevel
+    var statusMetric: StatusMetric
+    var statusIcon: StatusIcon
     init(_ defaults: UserDefaults = .standard) {
         self.defaults = defaults
         enabled = Set(
@@ -627,6 +677,8 @@ struct Preferences {
             .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         notifications = defaults.bool(forKey: "notifications")
         samplingLevel = SamplingLevel(defaults: defaults)
+        statusMetric = defaults.string(forKey: "statusMetric").flatMap(StatusMetric.init(rawValue:)) ?? .network
+        statusIcon = defaults.string(forKey: "statusIcon").flatMap(StatusIcon.init(rawValue:)) ?? .orbit
     }
     func isAI(_ app: String) -> Bool { aiNames.contains { app.localizedCaseInsensitiveContains($0) } }
     func save() {
@@ -635,6 +687,8 @@ struct Preferences {
         defaults.set(aiNames.joined(separator: ","), forKey: "ai")
         defaults.set(notifications, forKey: "notifications")
         defaults.set(samplingLevel.rawValue, forKey: "samplingLevel")
+        defaults.set(statusMetric.rawValue, forKey: "statusMetric")
+        defaults.set(statusIcon.rawValue, forKey: "statusIcon")
     }
     static func identity(_ defaults: UserDefaults = .standard) -> String {
         if let id = defaults.string(forKey: "device") { return id }

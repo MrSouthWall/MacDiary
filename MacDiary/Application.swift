@@ -13,17 +13,15 @@ import AppKit
     }
 #endif
 
-final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let recorder: Recorder
     private(set) var status: NSStatusItem?
+    private var meter: StatusMeter?
     private(set) var main: MainWindow?
-    private var preparation: Timer?
-    private var preparedWindow: MainWindow?
-    private let menu = NSMenu()
-    private let overview = NSMenuItem()
-    private let io = NSMenuItem()
-    private let alertItem = NSMenuItem()
-    private let pauseItem = NSMenuItem()
+    private(set) var panel: StatusPanel?
+    private let popover = NSPopover()
+    private var outsideClickMonitors: [Any] = []
+    private var sleepActivity: NSObjectProtocol?
     init(recorder: Recorder = Recorder()) { self.recorder = recorder }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -38,38 +36,60 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func configure() {
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         self.status = status
-        status.button?.toolTip = "MacDiary · Mac日记"
-        menu.delegate = self
-        let open = add("打开 MacDiary", action: #selector(openWindow), key: "o")
-        open.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
-        menu.addItem(.separator())
-        menu.addItem(overview)
-        menu.addItem(io)
-        alertItem.action = #selector(showEvents)
-        alertItem.target = self
-        menu.addItem(alertItem)
-        menu.addItem(.separator())
-        for (s, title, action) in [
-            ("externaldrive", "硬盘日记", #selector(showDisks)), ("clock.arrow.circlepath", "时间回溯", #selector(showReplay)),
-        ] {
-            add(title, action: action).image = NSImage(systemSymbolName: s, accessibilityDescription: nil)
-        }
-        menu.addItem(.separator())
-        pauseItem.target = self
-        pauseItem.action = #selector(pause)
-        menu.addItem(pauseItem)
-        add("设置…", action: #selector(settings), key: ",")
-        menu.addItem(.separator())
-        add("退出 MacDiary", action: #selector(quit), key: "q")
-        status.menu = menu
+        meter = StatusMeter(status: status)
+        status.button?.target = self
+        status.button?.action = #selector(togglePanel)
+        status.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        // A closing animation can swallow the next click on the status item.
+        popover.animates = false
+        popover.behavior = .transient
+        popover.delegate = self
+        setSleepPrevention(recorder.defaults.bool(forKey: "preventIdleSleep"))
         installMenu()
+        meter?.onReading = { [weak self] reading in self?.panel?.display(reading) }
+        recorder.awayChanged = { [weak self] away in self?.meter?.setAway(away) }
         recorder.changed = { [weak self] in self?.changed() }
         changed()
     }
-    @discardableResult private func add(_ title: String, action: Selector, key: String = "") -> NSMenuItem {
-        let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
-        item.target = self
-        return item
+    @objc private func togglePanel() {
+        guard let button = status?.button else { return }
+        if popover.isShown {
+            popover.performClose(nil)
+            return
+        }
+        if panel == nil {
+            let controller = StatusPanel(application: self)
+            popover.contentViewController = controller
+            // Notices share the title row and never resize an open popover.
+            popover.contentSize = controller.view.fittingSize
+            panel = controller
+        }
+        updatePanel()
+        meter?.setPanelVisible(true)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    }
+    func popoverDidShow(_ notification: Notification) {
+        // A status item can show the popover while another application stays active.
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let global = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
+            self?.popover.performClose(nil)
+        }
+        let local = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
+            if let self, event.window !== self.panel?.view.window, event.window !== self.status?.button?.window {
+                self.popover.performClose(nil)
+            }
+            return event
+        }
+        outsideClickMonitors = [global, local].compactMap { $0 }
+    }
+    func popoverDidClose(_ notification: Notification) {
+        for monitor in outsideClickMonitors { NSEvent.removeMonitor(monitor) }
+        outsideClickMonitors.removeAll()
+        meter?.setPanelVisible(false)
+    }
+    private func updatePanel() {
+        guard let panel else { return }
+        panel.update(recorder, preventingSleep: sleepActivity != nil)
     }
     private func installMenu() {
         let menu = NSMenu()
@@ -92,60 +112,27 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         NSApp.mainMenu = menu
     }
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        let v = recorder.latest?.stats ?? Values()
-        overview.title = recorder.failure != nil ? "数据库不可用，请检查设置" : "CPU \(v.text(.cpu))    内存 \(v.text(.memory))"
-        let duration = v[.sampleSpan] ?? v.n(.awake)
-        if duration > 0, let r = v[.read], let w = v[.write] {
-            io.title = "读 \(Fmt.bytes(r/duration))/s    写 \(Fmt.bytes(w/duration))/s"
-        } else {
-            io.title = recorder.paused ? "已暂停记录" : "等待下一次采样"
-        }
-        alertItem.title = "查看提醒 · " + (recorder.warning?.title ?? "")
-        alertItem.isHidden = recorder.warning == nil
-        pauseItem.title = recorder.paused ? "继续记录" : "暂停记录"
-        pauseItem.image = NSImage(
-            systemSymbolName: recorder.paused ? "play.circle" : "pause.circle", accessibilityDescription: nil)
-    }
-    // Only prepare AppKit controls when the pointer rests on a window command.
-    // No launch-time hidden window, report query or additional monitoring timer.
-    func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
-        preparation?.invalidate()
-        guard main == nil, preparedWindow == nil, let action = item?.action,
-            [#selector(openWindow), #selector(settings), #selector(showDisks), #selector(showReplay), #selector(showEvents)]
-                .contains(action)
-        else { return }
-        let timer = Timer(fire: Date().addingTimeInterval(0.08), interval: 0, repeats: false) { [weak self] _ in
-            guard let self, self.main == nil else { return }
-            self.preparedWindow = MainWindow(recorder: self.recorder, initial: nil)
-        }
-        preparation = timer
-        RunLoop.main.add(timer, forMode: .eventTracking)
-    }
-    func menuDidClose(_ menu: NSMenu) {
-        preparation?.invalidate()
-        preparation = nil
-        // AppKit may deliver the selected action just after closing the menu.
-        guard let preparedWindow else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self, weak preparedWindow] in
-            if self?.preparedWindow === preparedWindow { self?.preparedWindow = nil }
-        }
-    }
     private func changed() {
-        let warning = recorder.warning != nil || recorder.failure != nil
-        let symbol =
-            warning ? "exclamationmark.triangle.fill" : recorder.paused ? "pause.circle" : "waveform.path.ecg.rectangle"
-        let icon =
-            NSImage(systemSymbolName: symbol, accessibilityDescription: "MacDiary")
-            ?? NSImage(systemSymbolName: "chart.bar", accessibilityDescription: "MacDiary")
-        icon?.isTemplate = true
-        status?.button?.image = icon
-        status?.button?.contentTintColor = warning ? .systemRed : nil
+        meter?.update(recorder)
+        updatePanel()
         main?.update()
+    }
+    func customize(_ change: (inout Preferences) -> Void) {
+        var prefs = recorder.preferences
+        change(&prefs)
+        if prefs.statusMetric == recorder.preferences.statusMetric && prefs.statusIcon == recorder.preferences.statusIcon {
+            // Clicking the current option must keep it highlighted.
+            updatePanel()
+            return
+        }
+        recorder.update(prefs)
+        if let dashboard = main?.dashboard, dashboard.section == .settings, dashboard.detail == nil {
+            dashboard.render()
+        }
     }
     @objc func openWindow() { present() }
     private func present(_ section: Section? = nil) {
-        preparation?.invalidate()
+        popover.performClose(nil)
         if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
         if let main {
             if let section {
@@ -153,10 +140,6 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else if main.window?.isVisible != true {
                 main.dashboard.reload()
             }
-        } else if let preparedWindow {
-            main = preparedWindow
-            self.preparedWindow = nil
-            preparedWindow.navigate(section ?? .overview)
         } else {
             main = MainWindow(recorder: recorder, initial: section ?? .overview)
         }
@@ -164,21 +147,38 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
         main?.window?.deminiaturize(nil)
         main?.showWindow(nil)
     }
-    @objc private func settings() { present(.settings) }
-    @objc private func showEvents() {
+    @objc func settings() { present(.settings) }
+    func showEvents() {
         recorder.acknowledge()
         present(.events)
     }
-    @objc private func showDisks() { present(.disks) }
-    @objc private func showReplay() { present(.replay) }
-    @objc private func pause() { recorder.togglePause() }
-    @objc private func quit() { NSApp.terminate(nil) }
+    func toggleSleepPrevention() {
+        let enabled = sleepActivity == nil
+        recorder.defaults.set(enabled, forKey: "preventIdleSleep")
+        setSleepPrevention(enabled)
+    }
+    private func setSleepPrevention(_ enabled: Bool) {
+        if enabled && sleepActivity == nil {
+            sleepActivity = ProcessInfo.processInfo.beginActivity(
+                options: .idleSystemSleepDisabled, reason: "MacDiary · 阻止电脑休眠")
+        } else if !enabled, let sleepActivity {
+            ProcessInfo.processInfo.endActivity(sleepActivity)
+            self.sleepActivity = nil
+        }
+        updatePanel()
+    }
+    @objc func quit() { NSApp.terminate(nil) }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         openWindow()
         return true
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationWillTerminate(_ notification: Notification) {
+        popover.close()
+        setSleepPrevention(false)
+        recorder.awayChanged = nil
+        recorder.changed = nil
+        meter?.stop()
         main?.dashboard.trace?.stop()
         recorder.finish()
         if let status { NSStatusBar.system.removeStatusItem(status) }

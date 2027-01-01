@@ -11,6 +11,7 @@ final class Recorder {
     private(set) var failure: String?
     private(set) var importing = false
     var changed: (() -> Void)?
+    var awayChanged: ((Bool) -> Void)?
     var keyboardAvailable: Bool { counter.keyboardAvailable }
     var folder: URL { defaults.url(forKey: "storage") ?? DiaryStore.defaultFolder }
 
@@ -192,13 +193,13 @@ final class Recorder {
             guard let self else { return }
             self.sample(force: true)
             self.sleeping = true
-            self.counter.setAway(true)
+            self.updateAway()
             self.event("电脑休眠")
         }
         observe(NSWorkspace.didWakeNotification) { [weak self] _ in
             guard let self else { return }
             self.sleeping = false
-            self.counter.setAway(self.locked)
+            self.updateAway()
             self.event("电脑唤醒")
             self.resetSensors()
             self.sample(force: true)
@@ -222,7 +223,12 @@ final class Recorder {
             event(off ? "屏幕休眠" : "屏幕唤醒")
         }
         locked = screenAsleep || sessionInactive
-        counter.setAway(locked || sleeping)
+        updateAway()
+    }
+    private func updateAway() {
+        let away = locked || sleeping
+        counter.setAway(away)
+        awayChanged?(away)
     }
     private func event(_ title: String) {
         guard !paused, preferences.enabled.contains(.events) else { return }
@@ -299,7 +305,7 @@ final class Recorder {
             connections.start()
         }
         counter.start(preferences.enabled)
-        counter.setAway(locked || sleeping)
+        updateAway()
         scheduleTimer()
         sample(force: true)
     }

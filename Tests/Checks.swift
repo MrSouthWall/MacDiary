@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 
 @main
 struct Checks {
@@ -250,14 +251,88 @@ struct Checks {
         let delegate = Application(recorder: recorder)
         delegate.configure()
         recorder.start()
-        let statusMenu = delegate.status!.menu!
-        delegate.menu(statusMenu, willHighlight: statusMenu.items.first)
-        let hoverUntil = Date().addingTimeInterval(0.25)
-        while Date() < hoverUntil && RunLoop.main.run(mode: .eventTracking, before: hoverUntil) {}
-        precondition(delegate.main == nil)
-        delegate.menuDidClose(statusMenu)
-        delegate.openWindow()
+        // Let AppKit position the status item before anchoring a popover to it.
+        pump(0.5)
+        delegate.status!.button!.performClick(nil)
+        pump(1.3)
+        let panel = delegate.panel!
+        precondition(delegate.main == nil && panel.view.window?.isVisible == true)
+        if #available(macOS 26, *) {
+            precondition(descendants(NSGlassEffectView.self, in: panel.view).isEmpty)
+        }
+        func spinningIcons() -> Set<StatusIcon> {
+            Set(panel.icons.compactMap { icon, button in
+                let view = descendants(StatusIconView.self, in: button).first!
+                return view.layer?.sublayers?.contains { $0.animation(forKey: "spin") != nil } == true ? icon : nil
+            })
+        }
+        let selected = recorder.preferences.statusIcon
+        let other = StatusIcon.allCases.first { $0 != selected }!
+        let allowsMotion = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        func pointerEvent(_ type: NSEvent.EventType) -> NSEvent {
+            NSEvent.enterExitEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0,
+                                   windowNumber: panel.view.window!.windowNumber, context: nil,
+                                   eventNumber: 1, trackingNumber: 1, userData: nil)!
+        }
+        for button in panel.icons.values { button.mouseExited(with: pointerEvent(.mouseExited)) }
+        precondition(descendants(StatusIconView.self, in: panel.view).count == StatusIcon.allCases.count)
+        precondition(spinningIcons() == (allowsMotion ? [selected] : []))
+        panel.icons[other]!.mouseEntered(with: pointerEvent(.mouseEntered))
+        precondition(spinningIcons() == (allowsMotion ? [selected, other] : []))
+        precondition(Preferences(prefs).statusIcon == selected)
+        panel.icons[other]!.mouseExited(with: pointerEvent(.mouseExited))
+        precondition(spinningIcons() == (allowsMotion ? [selected] : []))
+        panel.icons[other]!.performClick(nil)
+        precondition(spinningIcons() == (allowsMotion ? [other] : []))
+        panel.icons[selected]!.performClick(nil)
+        precondition(spinningIcons() == (allowsMotion ? [selected] : []))
+        let panelFrame = panel.view.window!.frame
+        let size = panel.view.fittingSize
+        let recordingFrame = panel.recording.convert(panel.recording.bounds, to: panel.view)
+        let longWarning = String(repeating: "硬盘温度偏高", count: 8)
+        for warning in ["内存压力升高", longWarning, nil] {
+            panel.updateNotice(warning: warning, failure: nil)
+            pump()
+            precondition(panel.notice.title == (warning ?? ""))
+            precondition(panel.view.window?.frame == panelFrame && panel.view.fittingSize == size)
+            precondition(panel.recording.convert(panel.recording.bounds, to: panel.view) == recordingFrame)
+            precondition(panel.notice.frame.minX > panel.open.frame.maxX)
+        }
+        print("PASS  fixed panel size and control positions with and without alerts")
+        for mode in [NSAppearance.Name.aqua, .darkAqua] {
+            panel.view.appearance = NSAppearance(named: mode)
+            pump()
+            try Writer.png(panel.view).write(to: out.appendingPathComponent("status-\(mode.rawValue).png"))
+        }
+        let commands = descendants(PanelButton.self, in: panel.view).filter {
+            ["MacDiary", "设置…", "退出 MacDiary"].contains($0.title)
+        }
+        precondition(commands.count == 3)
+        for command in commands {
+            let label = descendants(NSTextField.self, in: command).first!
+            let icons = descendants(NSImageView.self, in: command)
+            precondition(!icons.isEmpty && label.stringValue == command.title)
+            var visible = NSRect.null
+            for child in [label] + icons.map({ $0 as NSView }) {
+                let rect = command.convert(child.alignmentRect(forFrame: child.frame), from: child.superview)
+                precondition(command.bounds.insetBy(dx: 10, dy: 6).contains(rect))
+                visible = visible.union(command.convert(rect, to: panel.view))
+            }
+            // The outer control padding belongs to the hover area, not the resting content.
+            let right = panel.view.bounds.maxX - visible.maxX
+            if command.title != "退出 MacDiary" { precondition((14...18).contains(visible.minX)) }
+            if command.title == "退出 MacDiary" { precondition((14...18).contains(right)) }
+            if command === panel.open {
+                precondition((14...18).contains(panel.view.bounds.maxY - visible.maxY))
+            } else {
+                precondition((14...18).contains(visible.minY))
+            }
+        }
+        panel.open.performClick(nil)
         pump(0.4)
+        precondition(panel.open.state == .off)
+        precondition(spinningIcons().isEmpty)
+        print("PASS  inline icon rotation / hover without selection / switching / stop on close")
         let shell = delegate.main!
         let dashboard = shell.dashboard
         let window = shell.window!
@@ -465,6 +540,70 @@ struct Checks {
                 pump()
                 precondition(pairs.allSatisfy(\.isSideBySide))
                 let original = recorder.preferences
+                let icons = descendants(NSSegmentedControl.self, in: dashboard.page).first {
+                    $0.accessibilityLabel() == "菜单栏图标"
+                }!
+                let statusButton = delegate.status!.button!
+                let rotor = statusButton.subviews.flatMap { $0.layer?.sublayers ?? [] }.first {
+                    $0.animation(forKey: "spin") != nil
+                }!
+                let iconView = statusButton.subviews.compactMap { $0 as? StatusIconView }.first!
+                let oldSpeed = rotor.speed
+                for cpu: Double in [100, 35, 97, 0, 100] {
+                    let before = rotor.convertTime(CACurrentMediaTime(), from: nil)
+                    let period = StatusSample.rotationPeriod(cpu: cpu)
+                    iconView.rotate(period: period)
+                    let now = CACurrentMediaTime()
+                    let after = rotor.convertTime(now, from: nil)
+                    precondition(after >= before && after - before < 0.05)
+                    let step = rotor.convertTime(now + 1, from: nil) - after
+                    precondition(abs(step - 1 / period) < 0.0001 && step < 0.5)
+                }
+                iconView.rotate(period: 1 / Double(oldSpeed))
+                let previousImage = statusButton.image
+                precondition(icons.trackingMode == .selectOne && icons.segmentCount == StatusIcon.allCases.count)
+                precondition(icons.selectedSegment == StatusIcon.allCases.firstIndex(of: original.statusIcon))
+                for (index, icon) in StatusIcon.allCases.enumerated() {
+                    precondition(icons.image(forSegment: index)?.isTemplate == true)
+                    precondition(icons.toolTip(forSegment: index) == icon.title)
+                    let oldMask = rotor.mask?.contents as AnyObject?
+                    icons.selectedSegment = index
+                    icons.sendAction(icons.action, to: icons.target)
+                    precondition(Preferences(prefs).statusIcon == icon && recorder.preferences.statusMetric == .network)
+                    let newMask = rotor.mask?.contents as AnyObject?
+                    precondition(newMask != nil && newMask !== oldMask)
+                    precondition(rotor.animation(forKey: "spin") != nil && statusButton.image === previousImage)
+                }
+                let oldAppearance = statusButton.appearance
+                for (mode, color) in [(NSAppearance.Name.aqua, NSColor.black), (.darkAqua, .white)] {
+                    statusButton.appearance = NSAppearance(named: mode)
+                    pump()
+                    precondition(rotor.backgroundColor == color.cgColor && statusButton.contentTintColor == nil)
+                }
+                statusButton.appearance = oldAppearance
+                print("PASS  status icon switching / monochrome appearance / continuous rotation")
+                func metricPicker() -> Choice {
+                    descendants(Choice.self, in: dashboard.page).first { $0.accessibilityLabel() == "菜单栏显示" }!
+                }
+                let picker = metricPicker()
+                precondition(picker.titleOfSelectedItem == "网速")
+                picker.selectItem(withTitle: "已用内存")
+                picker.sendAction(picker.action, to: picker.target)
+                precondition(panel.metrics[.memory]?.state == .on)
+                precondition(Preferences(prefs).statusMetric == .memory)
+                var disabled = recorder.preferences
+                disabled.enabled.remove(.memory)
+                recorder.update(disabled)
+                dashboard.render()
+                precondition(delegate.status?.button?.image == nil)
+                precondition(panel.metrics[.memory]?.isEnabled == false)
+                precondition(metricPicker().selectedItem?.isEnabled == false)
+                disabled.enabled.insert(.memory)
+                recorder.update(disabled)
+                precondition(delegate.status?.button?.image != nil)
+                panel.metrics[.network]!.performClick(nil)
+                precondition(metricPicker().titleOfSelectedItem == "网速")
+                print("PASS  menu bar and settings selection sync / disabled module and recovery")
                 var enabled = original
                 enabled.enabled.insert(.keyboard)
                 recorder.update(enabled)
@@ -766,6 +905,26 @@ struct Checks {
         delegate.openWindow()
         pump()
         precondition(window.isVisible)
+        let statusButton = delegate.status!.button!
+        statusButton.performClick(nil)
+        pump(0.5)
+        let settings = commands.first { $0.title == "设置…" }!
+        settings.performClick(nil)
+        pump(0.5)
+        precondition(dashboard.section == .settings && panel.view.window?.isVisible != true)
+        statusButton.performClick(nil)
+        pump(0.5)
+        precondition(panel.view.window?.isVisible == true && commands.allSatisfy { $0.state == .off })
+        precondition(panel.metrics.values.filter { $0.state == .on }.count == 1)
+        precondition(panel.icons.values.filter { $0.state == .on }.count == 1)
+        let outside = NSEvent.mouseEvent(with: .otherMouseDown, location: .init(x: 20, y: 20),
+                                         modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                         windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+                                         clickCount: 1, pressure: 1)!
+        NSApp.sendEvent(outside)
+        pump(0.5)
+        precondition(panel.view.window?.isVisible != true && spinningIcons().isEmpty)
+        print("PASS  momentary panel commands / outside click after reopening")
         window.close()
         delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
         print("PASS  menu bar / scrolling sidebar / all pages / secondary navigation / missing data / filters / adaptive cards / replay / immersion / PNG / close / reopen")
@@ -787,8 +946,74 @@ struct Checks {
         delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
         precondition(delegate.main?.window?.isVisible == true && prefs.bool(forKey: "seenWindow"))
         pump(3)
+        let button = delegate.status!.button!
+        let rotor = button.subviews.flatMap { $0.layer?.sublayers ?? [] }.first { $0.animation(forKey: "spin") != nil }
+        precondition(rotor?.anchorPoint == CGPoint(x: 0.5, y: 0.5))
+        precondition(button.toolTip?.contains("CPU ") == false && button.toolTip?.contains("上传 ") == true
+            && button.toolTip?.contains("下载 ") == true)
+        let width = button.frame.width
+        let frame = button.frame
+        let points = [NSPoint(x: frame.minX + 16, y: frame.midY),
+                      NSPoint(x: frame.maxX - 16, y: frame.midY + 5),
+                      NSPoint(x: frame.maxX - 16, y: frame.midY - 5)]
+        for point in points {
+            let target = button.hitTest(point)
+            precondition(target === button)
+            (target as? NSButton)?.performClick(nil)
+            pump(1.3)
+            precondition(delegate.panel?.view.window?.isVisible == true)
+            button.performClick(nil)
+            pump(1.3)
+            precondition(delegate.panel?.view.window?.isVisible != true)
+        }
+        button.performClick(nil)
+        pump(1.3)
+        let panel = delegate.panel!
+        panel.metrics[.network]!.performClick(nil)
+        precondition(panel.metrics[.network]?.state == .on)
+        let sleepItem = panel.sleep
+        let recordFrame = panel.recording.convert(panel.recording.bounds, to: panel.view)
+        let sleepFrame = sleepItem.convert(sleepItem.bounds, to: panel.view)
+        precondition(recordFrame.maxX < sleepFrame.minX && recordFrame.midY == sleepFrame.midY)
+        func statusTextLayout(_ button: PanelButton) -> (NSRect, CGFloat) {
+            panel.view.layoutSubtreeIfNeeded()
+            let label = button.subviews.compactMap { $0 as? NSTextField }.first!
+            precondition(label.stringValue == button.title)
+            return (label.convert(label.bounds, to: panel.view), label.font!.pointSize)
+        }
+        let recordingLayout = statusTextLayout(panel.recording)
+        let sleepLayout = statusTextLayout(sleepItem)
+        precondition(panel.recording.title == "记录中" && panel.recording.state == .on)
+        precondition(sleepItem.isEnabled && sleepItem.state == .off && sleepItem.title == "可自动休眠")
+        sleepItem.performClick(nil)
+        precondition(sleepItem.state == .on && sleepItem.title == "已阻止休眠" && !recorder.paused)
+        precondition(statusTextLayout(sleepItem) == sleepLayout)
+        sleepItem.performClick(nil)
+        precondition(sleepItem.state == .off)
+        for icon in StatusIcon.allCases {
+            panel.icons[icon]!.performClick(nil)
+            precondition(panel.icons[icon]?.state == .on && Preferences(prefs).statusIcon == icon)
+        }
+        print("PASS  spinning icon / shared status panel / icon picker")
+        for metric in [StatusMetric.cpu, .memory, .storage, .icon, .network] {
+            panel.metrics[metric]!.performClick(nil)
+            pump(metric == .cpu || metric == .network ? 1.5 : 0.4)
+            precondition(panel.metrics.filter { $0.value.state == .on }.map(\.key) == [metric])
+            precondition(Preferences(prefs).statusMetric == metric)
+            let text = button.toolTip ?? ""
+            precondition(text.contains("上传 ") == (metric == .network))
+            precondition(text.contains("下载 ") == (metric == .network))
+            precondition((button.image == nil) == (metric == .icon))
+            for item in [StatusMetric.cpu, .memory, .storage] {
+                precondition(text.contains(item.title) == (metric == item))
+                precondition(!text.contains(item.title + " —"))
+            }
+            if metric == .cpu { precondition(text.contains("%")) }
+        }
+        print("PASS  live CPU / memory / startup disk / icon / network selection")
         recorder.sample()
         pump(2)
+        precondition(button.frame.width == width && panel.view.window?.isVisible == true)
         guard let last = recorder.latest, last.stats[.cpu] != nil else {
             throw DiaryError("Missing CPU or failed to sample")
         }
@@ -806,15 +1031,42 @@ struct Checks {
         for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification,
                      NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             center.post(name: name, object: nil)
+            let active = name == NSWorkspace.sessionDidBecomeActiveNotification
+            precondition((rotor?.animation(forKey: "spin") != nil) == active)
         }
-        recorder.togglePause()
+        sleepItem.performClick(nil)
+        panel.recording.performClick(nil)
         pump(0.5)
-        precondition(recorder.paused)
-        recorder.togglePause()
-        pump(0.5)
-        precondition(!recorder.paused)
+        precondition(sleepItem.state == .on)
+        precondition(recorder.paused && rotor?.animation(forKey: "spin") == nil)
+        precondition(button.toolTip?.contains("已暂停记录") == true && panel.recording.state == .off && panel.recording.title == "已暂停")
+        precondition(statusTextLayout(panel.recording) == recordingLayout && statusTextLayout(sleepItem) == sleepLayout)
+        panel.recording.performClick(nil)
+        precondition(panel.recording.title == "记录中" && panel.recording.state == .on)
+        precondition(statusTextLayout(panel.recording) == recordingLayout)
+        precondition(button.toolTip?.contains("上传 —") == true)
+        pump(1.5)
+        precondition(!recorder.paused && rotor?.animation(forKey: "spin") != nil && button.frame.width == width)
+        precondition(button.toolTip?.contains("下载 ") == true && button.toolTip?.contains("上传 —") == false)
         shell.close()
+        precondition(sleepItem.state == .on)
         delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        precondition(sleepItem.state == .off)
+        for enabled in [true, false] {
+            let next = Application(recorder: Recorder(defaults: UserDefaults(suiteName: domain)!, testMode: true))
+            next.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+            pump(0.5)
+            next.status!.button!.performClick(nil)
+            pump(0.5)
+            let restored = next.panel!.sleep
+            precondition(restored.state == (enabled ? .on : .off))
+            precondition(restored.title == (enabled ? "已阻止休眠" : "可自动休眠"))
+            if enabled { restored.performClick(nil) }
+            precondition(restored.state == .off)
+            next.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        }
+        print("PASS  idle sleep prevention / toggle / pause / window close / termination / relaunch on and off")
+        precondition(rotor?.animation(forKey: "spin") == nil)
         let frames = try db.load(Period.today.interval())
         precondition(frames.count > 2 && frames.allSatisfy { $0.keys.isEmpty && $0.stats[.clicks] == nil })
         let titles = Set(frames.compactMap { $0.event?.title })

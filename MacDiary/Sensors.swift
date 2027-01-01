@@ -306,6 +306,34 @@ struct ProbeSchedule {
     }
 }
 
+extension MDSystem {
+    func cpuLoad(since old: MDSystem) -> (percent: Double, ticks: Double)? {
+        guard hasCPU, old.hasCPU, user >= old.user, kernel >= old.kernel, nice >= old.nice, idle >= old.idle else {
+            return nil
+        }
+        let used = Double(busy - old.busy)
+        let total = used + Double(idle - old.idle)
+        return total > 0 ? (used * 100 / total, total) : nil
+    }
+}
+
+extension MDNetwork {
+    // Each reader keeps its own baseline. A menu refresh must never consume a diary delta.
+    static func interfaces() -> [String: MDNetwork] {
+        withUnsafeTemporaryAllocation(of: MDNetwork.self, capacity: 128) { buffer in
+            let count = Int(MDInterfaces(buffer.baseAddress, Int32(buffer.count)))
+            var links = [String: MDNetwork](minimumCapacity: count)
+            for var link in buffer.prefix(count) {
+                let name = withUnsafeBytes(of: &link.name) {
+                    String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
+                }
+                links[name] = link
+            }
+            return links
+        }
+    }
+}
+
 final class Sensors {
     private var system: MDSystem?
     private var links = [String: MDNetwork]()
@@ -326,7 +354,6 @@ final class Sensors {
     private var batteryPoll = ProbeSchedule()
     private var batteryHealth = Values()
     private lazy var taskBuffer = [MDTask](repeating: MDTask(), count: 1024)
-    private lazy var interfaces = [MDNetwork](repeating: MDNetwork(), count: 128)
     private var thermal = MDThermal()
     private var wasCharging: Double?
     private let disk = DiskReader()
@@ -347,20 +374,13 @@ final class Sensors {
             return schedule.due(at: date, every: period, tolerance: period == seconds ? intervals.tolerance : 0)
         }
         if enabled.contains(.performance) {
-            if let previous = system, now.hasCPU && previous.hasCPU,
-                now.user >= previous.user, now.kernel >= previous.kernel,
-                now.nice >= previous.nice, now.idle >= previous.idle
-            {
-                let busy = Double(now.busy - previous.busy)
-                let all = busy + Double(now.idle - previous.idle)
-                if all > 0 {
-                    frame.stats[.cpu] = busy * 100 / all
-                    frame.stats[.cpuPeak] = frame.stats[.cpu]
-                    frame.stats[.userCPU] = Double(now.user - previous.user) * 100 / all
-                    frame.stats[.kernelCPU] = Double(now.kernel - previous.kernel) * 100 / all
-                    frame.stats[.niceCPU] = Double(now.nice - previous.nice) * 100 / all
-                    frame.stats[.idleCPU] = Double(now.idle - previous.idle) * 100 / all
-                }
+            if let previous = system, let load = now.cpuLoad(since: previous) {
+                frame.stats[.cpu] = load.percent
+                frame.stats[.cpuPeak] = load.percent
+                frame.stats[.userCPU] = Double(now.user - previous.user) * 100 / load.ticks
+                frame.stats[.kernelCPU] = Double(now.kernel - previous.kernel) * 100 / load.ticks
+                frame.stats[.niceCPU] = Double(now.nice - previous.nice) * 100 / load.ticks
+                frame.stats[.idleCPU] = Double(now.idle - previous.idle) * 100 / load.ticks
             }
             Registry.gpu(into: &frame.stats)
             frame.stats[.thermal] = Double(state.rawValue)
@@ -460,14 +480,9 @@ final class Sensors {
     }
 
     private func network(into frame: inout Frame, extra: inout Telemetry) {
-        let count = MDInterfaces(&interfaces, 128)
-        guard count > 0 else { return }
-        var next = [String: MDNetwork](minimumCapacity: Int(count))
-        for var link in interfaces.prefix(Int(count)) {
-            let name = withUnsafeBytes(of: &link.name) {
-                String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
-            }
-            next[name] = link
+        let next = MDNetwork.interfaces()
+        guard !next.isEmpty else { return }
+        for (name, link) in next {
             guard let old = links[name] else { continue }
             var stats = Values()
             func add(_ metric: Metric, _ from: UInt64, _ to: UInt64) {

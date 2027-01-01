@@ -3,10 +3,79 @@ import Foundation
 extension Checks {
     static func coverage() throws {
         try testCPU()
+        testStatusMeter()
         try testHealth()
         try testIntervals()
         try testReports()
         print("PASS  concurrent helpers / screen-off CPU / SMART refresh failure and recovery / weighted I/O / timeline / extended archives / crash headers")
+    }
+
+    private static func testStatusMeter() {
+        func system(_ busy: UInt64, _ idle: UInt64) -> MDSystem {
+            var sample = MDSystem()
+            sample.hasCPU = true
+            sample.user = busy
+            sample.busy = busy
+            sample.idle = idle
+            return sample
+        }
+        func link(_ up: UInt64, _ down: UInt64) -> MDNetwork {
+            var item = MDNetwork()
+            item.up = up
+            item.down = down
+            return item
+        }
+        let base = system(100, 400)
+        precondition(base.cpuLoad(since: base) == nil && base.cpuLoad(since: MDSystem()) == nil)
+        precondition(system(0, 1000).cpuLoad(since: base) == nil)
+        precondition(system(199, 401).cpuLoad(since: base)?.percent == 99)
+        let turns = [0, 5, 25, 50, 75, 99, 100].map { StatusSample.rotationPeriod(cpu: Double($0)) }
+        precondition(zip(turns, turns.dropFirst()).allSatisfy { $0 > $1 })
+        precondition(turns[0] == 24 && turns[6] == 2.4)
+        precondition(turns.allSatisfy { 1.1 / $0 < 0.5 })
+
+        let old = StatusSample(time: 20, system: base, links: [
+            "en0": link(1000, 1000), "en1": link(200, 400), "en2": link(50, 50),
+        ])
+        let next = StatusSample(time: 22.5, system: base, links: [
+            "en0": link(3000, 5000), "en1": link(700, 0), "en3": link(10_000_000, 2_000_000),
+        ])
+        let rates = next.speeds(since: old)
+        precondition(rates?.up == 1000 && rates?.down == 1600)
+        precondition(next.speeds(since: next) == nil && old.speeds(since: next) == nil)
+        precondition(StatusSample(time: 24, system: base, links: [:]).speeds(since: next) == nil)
+        precondition(StatusSample.rate(0) == "0 B/s" && StatusSample.rate(999.9) == "1.0 KB/s")
+        precondition(StatusSample.rate(12_300) == "12.3 KB/s" && StatusSample.rate(125e6) == "125 MB/s")
+        precondition(StatusSample.rate(1.25e10) == "12.5 GB/s")
+        precondition(StatusSample.capacity(18_600_000_000) == "18.6 GB")
+        precondition(StatusSample.capacity(999_900_000_000) == "1.0 TB")
+        prefs.set("unknown", forKey: "statusMetric")
+        var options = Preferences(prefs)
+        precondition(options.statusMetric == .network)
+        for metric in StatusMetric.allCases {
+            options.statusMetric = metric
+            options.save()
+            precondition(Preferences(prefs).statusMetric == metric)
+            precondition(metric.available(in: []) == (metric == .icon))
+            precondition(metric.available(in: Set(Section.modules)))
+        }
+        prefs.removeObject(forKey: "statusMetric")
+        precondition(Preferences(prefs).statusMetric == .network)
+        precondition(StatusIcon.allCases == [.gear, .vinyl, .radar, .yinYang, .orbit])
+        prefs.set("gearshape.fill", forKey: "statusIcon")
+        precondition(Preferences(prefs).statusIcon == .gear)
+        for kept in StatusIcon.allCases {
+            prefs.set(kept.rawValue, forKey: "statusIcon")
+            precondition(Preferences(prefs).statusIcon == kept)
+        }
+        for removed in ["fanblades.fill", "camera.aperture", "sun.max.fill", "snowflake", "hurricane",
+                        "rocket", "paw", "pixelHeart", "ghost", "saturn", "comet"] {
+            prefs.set(removed, forKey: "statusIcon")
+            precondition(Preferences(prefs).statusIcon == .orbit)
+        }
+        prefs.removeObject(forKey: "statusIcon")
+        precondition(Preferences(prefs).statusIcon == .orbit)
+        print("PASS  menu bar CPU speed / per-interface network rates / unit changes / metric preferences")
     }
 
     private static func testCPU() throws {

@@ -36,6 +36,9 @@ final class RatioRing: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func draw(_ dirtyRect: NSRect) {
+        Self.drawRing(in: bounds, fraction: fraction, color: color)
+    }
+    static func drawRing(in bounds: NSRect, fraction: Double, color: NSColor) {
         let width = bounds.width * 0.096
         let circle = bounds.insetBy(dx: width / 2, dy: width / 2)
         let track = NSBezierPath(ovalIn: circle)

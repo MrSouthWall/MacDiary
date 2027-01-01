@@ -51,6 +51,29 @@ extension Dashboard {
             }
         }
         let sampling = prefs.samplingLevel.intervals
+        let metrics = StatusMetric.allCases
+        let metricPicker = Choice(metrics.map { $0.title(in: prefs.enabled) },
+                                  index: metrics.firstIndex(of: prefs.statusMetric) ?? 0) { [weak self] index in
+            self?.modify { $0.statusMetric = metrics[index] }
+        }
+        metricPicker.setAccessibilityLabel("菜单栏显示")
+        metricPicker.autoenablesItems = false
+        for (index, metric) in metrics.enumerated() {
+            metricPicker.item(at: index)?.isEnabled = metric.available(in: prefs.enabled)
+        }
+        let icons = StatusIcon.allCases
+        let iconPicker = NSSegmentedControl()
+        iconPicker.segmentCount = icons.count
+        iconPicker.trackingMode = .selectOne
+        iconPicker.target = self
+        iconPicker.action = #selector(changeStatusIcon(_:))
+        iconPicker.setAccessibilityLabel("菜单栏图标")
+        for (index, icon) in icons.enumerated() {
+            iconPicker.setImage(icon.image(size: 18), forSegment: index)
+            iconPicker.setToolTip(icon.title, forSegment: index)
+            iconPicker.setWidth(32, forSegment: index)
+        }
+        iconPicker.selectedSegment = icons.firstIndex(of: prefs.statusIcon) ?? 0
         func controlRow(_ controls: [NSView], equal: Bool = false) -> NSView {
             UI.row(controls, equal: equal).fixed(nil, UI.Space.page)
         }
@@ -59,6 +82,8 @@ extension Dashboard {
                 help: "关闭窗口后继续记录。默认使用标准频率。\n\n" + sampling.description
                     + "\n\n屏幕休眠、低电量模式或热压力较高时，应用流量和温度探测间隔至少为 5 分钟。键鼠及设备事件按发生时间统计。"),
             controlRow([UI.label("采样频率"), UI.space(), speed, guide]),
+            controlRow([UI.label("菜单栏显示"), UI.space(), metricPicker]),
+            controlRow([UI.label("菜单栏图标"), UI.space(), iconPicker]),
         ]
         if #available(macOS 13, *) {
             let login = Toggle("登录 Mac 时自动启动", SMAppService.mainApp.status == .enabled) { [weak self] on in
@@ -142,7 +167,7 @@ extension Dashboard {
             heading.append(UI.label("每 \(timing.sampleTime) · 每小时 \(timing.samplesPerHour) 次", .secondary))
             rows.append(UI.column([UI.row(heading, gap: UI.Space.tight), note(advice)], gap: UI.Space.tight))
         }
-        rows.append(note("以上频率适用于系统与应用资源。应用流量、温度等单独采样，键鼠计数不受影响。", .secondary))
+        rows.append(note("以上频率适用于系统与应用资源。应用流量、温度等单独采样，键鼠计数不受影响。菜单栏独立刷新，实时读数不写入日记。", .secondary))
         rows.append(UI.divider())
         // Medians from Tests/run.sh --sampling (5 standard, 3 per other level). Deltas compare
         // CPU seconds (including nettop) and process writes to standard.
@@ -162,6 +187,14 @@ extension Dashboard {
         ], gap: UI.Space.small))
         rows.append(note("增减幅度相对标准档。单核占用按每小时采样的 CPU 耗时折算。写入量取自系统进程统计，受缓存影响较大。数据来自一台 Mac 的加速测试，仅供参考。", .secondary))
         return UI.column(rows).fixed(width)
+    }
+
+    @objc private func changeStatusIcon(_ control: NSSegmentedControl) {
+        let icons = StatusIcon.allCases
+        guard icons.indices.contains(control.selectedSegment) else { return }
+        var prefs = recorder.preferences
+        prefs.statusIcon = icons[control.selectedSegment]
+        recorder.update(prefs)
     }
 
     @objc private func changeSamplingLevel(_ control: NSSegmentedControl) {
