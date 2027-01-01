@@ -148,6 +148,14 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         main?.showWindow(nil)
     }
     @objc func settings() { present(.settings) }
+    func openKeyboard() { present(.keyboard) }
+    @MainActor func floatKeyboard() {
+        popover.performClose(nil)
+        recorder.keyboard.showMain = { [weak self] in self?.openKeyboard() }
+        recorder.keyboard.showFloating()
+    }
+    func applicationDidBecomeActive(_ notification: Notification) { recorder.retryKeyboard() }
+    func applicationDidHide(_ notification: Notification) { recorder.keyboardWorkspace?.suspend() }
     func showEvents() {
         recorder.acknowledge()
         present(.events)

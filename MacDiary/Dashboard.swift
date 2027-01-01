@@ -59,7 +59,25 @@ final class Dashboard: NSViewController {
     var replayRequest: Recorder.ReadRequest?
     private var resetScroll = true
     private var lastFetched = Date.distantPast
-    var showsReport: Bool { section != .settings && detail != .folder && detail != .devices && !customising }
+    private var lastKeyboardStatus: [Bool] = []
+    private var lastKeyboardSample: Date?
+    private var lastKeyboardRange: DateInterval?
+    private var lastKeyboardFailure: String?
+    // Leave the SwiftUI keyboard and its layers in the hierarchy across
+    // background samples, date changes and application filters.
+    var mountedKeyboard: NSView? {
+        guard section == .keyboard, detail == nil, let pane = recorder.keyboard.pane,
+              pane.mode == recorder.keyboard.mode, let card = pane.card,
+              stack.arrangedSubviews.contains(where: { $0 === card }) else { return nil }
+        return card
+    }
+    private var keyboardStatus: [Bool] {
+        [recorder.paused, recorder.keyboardAvailable, recorder.preferences.enabled.contains(.keyboard)]
+    }
+    var showsReport: Bool {
+        if section == .keyboard { return recorder.keyboard.hasDateFilter }
+        return section != .settings && detail != .folder && detail != .devices && !customising
+    }
     var range: DateInterval {
         if section == .year { return Calendar.current.dateInterval(of: .year, for: year)! }
         return period.interval(from: from, to: to)
@@ -117,6 +135,7 @@ final class Dashboard: NSViewController {
     }
     func show(_ section: Section) {
         _ = view
+        if self.section == .keyboard, section != .keyboard { recorder.keyboard.suspend() }
         self.section = section
         appName = section == .apps ? pendingAppName : nil
         pendingAppName = nil
@@ -151,6 +170,17 @@ final class Dashboard: NSViewController {
         reload()
     }
     func update() {
+        if section == .keyboard, recorder.keyboard.adjustingPreferences, lastKeyboardStatus == keyboardStatus { return }
+        if section == .keyboard && !recorder.keyboard.showsSummary {
+            if recorder.keyboard.hasDateFilter { recorder.keyboard.store.selectRange(range) }
+            if lastKeyboardStatus != keyboardStatus { render() }
+            return
+        }
+        // Menu updates and other notifications can arrive many times between
+        // samples. They need no view changes, even on the detail screen.
+        if section == .keyboard, lastKeyboardStatus == keyboardStatus, lastKeyboardRange == range,
+           lastKeyboardFailure == recorder.failure, errorText == nil,
+           (recorder.keyboard.source == .history || lastKeyboardSample == recorder.latest?.date) { return }
         if section == .settings, detail == .data, request == nil,
             let status = samplingStatus, let frame = recorder.latest {
             populateSamplingStatus(status, frame: frame)
@@ -165,6 +195,7 @@ final class Dashboard: NSViewController {
         reload()
     }
     func suspend() {
+        if section == .keyboard { recorder.keyboard.suspend() }
         request?.cancel()
         request = nil
         endReplay()
@@ -183,10 +214,22 @@ final class Dashboard: NSViewController {
     func reload(afterSample: Bool = false) {
         request?.cancel()
         endReplay()
+        // Live input and cinema need no report. Playback has its own local date query.
+        if section == .keyboard, !recorder.keyboard.showsSummary {
+            request = nil
+            report = Report([])
+            errorText = nil
+            render()
+            return
+        }
         let machine = machine
         let selectedRange = range
         let section = section
         let selected = appName
+        let keyboard = section == .keyboard ? recorder.keyboard : nil
+        let source = keyboard?.source
+        let history = keyboard?.store.database
+        let local = recorder.machine
         let activity = section == .events && eventFilter == 3 ? activityOffset : nil
         let annualApps = section == .apps && selectedRange.duration > 32 * 86400
         let loading = "正在读取" + section.title + "…"
@@ -196,7 +239,10 @@ final class Dashboard: NSViewController {
         let lastSample = recorder.latest?.date
         request = recorder.read(purpose: afterSample ? .refresh : .display, { [weak monthProgress] store -> (Report, [String: String]) in
             let report: Report
-            if let activity {
+            if let history, let source {
+                report = try store.keyboardReport(selectedRange, machine: machine, local: local, source: source,
+                                                  history: history, hourly: hourly)
+            } else if let activity {
                 var result = Report([])
                 result.events = try store.events(selectedRange, machine: machine, limit: Dashboard.activityPageSize + 1,
                                                  activityOffset: activity)
@@ -215,11 +261,17 @@ final class Dashboard: NSViewController {
         }) { [weak self] result in
             guard let self else { return }
             self.request = nil
+            if keyboard?.loadingStatistics == true { keyboard?.loadingStatistics = false }
             switch result {
             case .success(let data):
                 self.report = data.0
                 self.machines = data.1
                 self.errorText = nil
+                if keyboard != nil {
+                    self.lastKeyboardSample = lastSample
+                    self.lastKeyboardRange = selectedRange
+                    self.lastKeyboardFailure = self.recorder.failure
+                }
             case .failure(let error):
                 self.report = Report([])
                 self.errorText = error.localizedDescription
@@ -234,6 +286,17 @@ final class Dashboard: NSViewController {
         if resetScroll {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self, weak request] in
                 guard let self, let request, self.request === request else { return }
+                if let keyboard {
+                    keyboard.loadingStatistics = true
+                    // Keep the previous result visible while reading a large
+                    // range. On first entry mount a usable keyboard immediately.
+                    if self.mountedKeyboard == nil && self.detail == nil {
+                        self.report = Report([])
+                        self.errorText = nil
+                        self.render()
+                    }
+                    return
+                }
                 for child in self.stack.arrangedSubviews { child.removeFromSuperview() }
                 let progress = NSProgressIndicator()
                 progress.style = .spinning
@@ -253,23 +316,31 @@ final class Dashboard: NSViewController {
         trace?.stop()
         trace = nil
         endReplay()
-        for view in stack.arrangedSubviews { view.removeFromSuperview() }
-        header()
+        let keyboard = mountedKeyboard
+        for view in stack.arrangedSubviews where view !== keyboard { view.removeFromSuperview() }
+        func insert(_ child: NSView, at index: Int) {
+            stack.insertArrangedSubview(child, at: index)
+            child.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+        insert(header(), at: 0)
         if let error = errorText ?? recorder.failure {
-            add(UI.empty("记录不可用 · " + error, icon: "exclamationmark.triangle"))
+            insert(UI.empty("记录不可用 · " + error, icon: "exclamationmark.triangle"), at: 1)
         }
         switch section {
         case .overview: overview()
         case .apps: applications()
         case .disks: disks()
-        case .keyboard, .mouse, .performance, .memory, .network, .battery: systemPage()
+        case .keyboard:
+            lastKeyboardStatus = keyboardStatus
+            keyboardPage()
+        case .mouse, .performance, .memory, .network, .battery: systemPage()
         case .events: events()
         case .replay: replay()
         case .year: annual()
         case .compare: compare()
         case .settings: settings()
         }
-        if offset != pageStart { view.layoutSubtreeIfNeeded() }
+        if offset != pageStart || section == .keyboard { view.layoutSubtreeIfNeeded() }
         if scroll.contentView.bounds.origin != offset {
             scroll.contentView.scroll(to: offset)
             scroll.reflectScrolledClipView(scroll.contentView)
@@ -325,7 +396,7 @@ final class Dashboard: NSViewController {
     func jump(_ title: String, _ section: Section) -> NSButton {
         ActionButton(title) { [weak self] in self?.navigate(section) }
     }
-    private func header() {
+    private func header() -> NSView {
         let title: String
         if section == .overview {
             title = period == .today ? "今日概览" : (period == .custom ? "区间概览" : period.title + "概览")
@@ -357,11 +428,20 @@ final class Dashboard: NSViewController {
                 end.setAccessibilityLabel("结束日期")
                 headerViews.append(UI.row([start, UI.label("至", .secondary), end, UI.space()]))
             } else if section != .replay || (period != .today && period != .yesterday) {
-                let start = period == .all ? report.rows.first?.date ?? report.events.last?.date ?? Date() : range.start
+                let first: Date?
+                if section == .keyboard, period == .all {
+                    first = recorder.keyboard.showsSummary
+                        ? report.rows.first(where: { $0.hasKeyboardActivity })?.date
+                        : recorder.keyboard.store.earliestRecord
+                } else {
+                    first = period == .all ? report.rows.first?.date ?? report.events.last?.date ?? Date() : range.start
+                }
                 let end = range.end.addingTimeInterval(-1)
-                let dateText = Calendar.current.isDate(start, inSameDayAs: end)
-                    ? Fmt.date(start, "yyyy 年 M 月 d 日  EEEE")
-                    : Fmt.date(start, "yyyy 年 M 月 d 日") + "  –  " + Fmt.date(end, "yyyy 年 M 月 d 日")
+                let dateText = first.map { start in
+                    Calendar.current.isDate(start, inSameDayAs: end)
+                        ? Fmt.date(start, "yyyy 年 M 月 d 日  EEEE")
+                        : Fmt.date(start, "yyyy 年 M 月 d 日") + "  –  " + Fmt.date(end, "yyyy 年 M 月 d 日")
+                } ?? "全部时间"
                 headerViews.append(UI.label(dateText, .secondary))
             }
         }
@@ -376,7 +456,9 @@ final class Dashboard: NSViewController {
             }
             children.append(picker)
         }
-        if machines.count > 1 && showsReport { children.append(machinePicker()) }
+        if machines.count > 1 && showsReport && (section != .keyboard || (recorder.keyboard.showsSummary && recorder.keyboard.source != .history)) {
+            children.append(machinePicker())
+        }
         if section == .overview {
             let button = ActionButton(customising ? "完成" : "自定义", icon: "slider.horizontal.3") { [weak self] in
                 self?.customising.toggle()
@@ -386,7 +468,16 @@ final class Dashboard: NSViewController {
             children.append(button)
         } else if section == .replay, !report.rows.isEmpty {
             children.append(immersionButton())
-        } else if detail == nil && Section.modules.contains(section) {
+        } else if section == .keyboard, recorder.keyboard.mode == .cinema {
+            children.append(UI.label("14 × 6 个键帽像素", .secondary))
+        } else if section == .keyboard, recorder.keyboard.hasDateFilter,
+                  !recorder.keyboard.showsSummary || recorder.keyboard.source == .history {
+            children.append(UI.label("本机回放库", .secondary))
+        } else if section == .keyboard && recorder.paused {
+            children.append(UI.label("记录已暂停", .secondary))
+            children.append(ActionButton("继续记录") { [weak self] in self?.recorder.togglePause() })
+        } else if detail == nil && Section.modules.contains(section)
+            && (section != .keyboard || recorder.keyboard.mode != .live) {
             let enabled = recorder.preferences.enabled.contains(section)
             let needsAccess = section == .keyboard && enabled && !recorder.keyboardAvailable && !recorder.paused
             if !enabled || needsAccess {
@@ -397,7 +488,7 @@ final class Dashboard: NSViewController {
                 ]))
             }
         }
-        add(UI.row(children, gap: UI.Space.row))
+        return UI.row(children, gap: UI.Space.row)
     }
     func machinePicker() -> NSView {
         let ids = machines.keys.sorted()
@@ -484,17 +575,31 @@ final class Dashboard: NSViewController {
         guard let first = dates.first else {
             return UI.card([header, UI.label("暂无记录", .secondary)])
         }
+        let keyboard = section == .keyboard && recorder.keyboard.source != .diary
+        let inspect: (Date) -> Void = { [weak self] date in
+            guard let self else { return }
+            if keyboard {
+                // Imported days need not have any general diary timeline.
+                let bucket = component.flatMap { calendar.dateInterval(of: $0, for: date) }
+                let range = self.range
+                self.from = max(bucket?.start ?? date, range.start)
+                self.to = min(bucket?.end.addingTimeInterval(-1) ?? date, range.end.addingTimeInterval(-1))
+                self.select(.custom)
+            } else {
+                self.review(at: date)
+            }
+        }
         if dates.count == 1 {
-            let date = ActionButton(Fmt.date(first, section == .year ? "M 月 d 日" : "MM/dd HH:mm")) { [weak self] in self?.review(at: first) }
+            let date = ActionButton(Fmt.date(first, section == .year ? "M 月 d 日" : "MM/dd HH:mm")) { inspect(first) }
             date.isBordered = false
             date.contentTintColor = .linkColor
-            date.toolTip = "查看当天的时间回溯"
+            date.toolTip = keyboard ? "查看这段时间的键盘统计" : "查看当天的时间回溯"
             let readings = series.map { ($0.title, $0.metric.format($0.samples[0])) }
             if compact { return UI.card([header, date, UI.details(readings, columns: 1)]) }
             return UI.card([header, UI.row([date, UI.space(), UI.details(readings, columns: readings.count)])])
         }
         let chart = Trend(dates: dates, series: series, height: section == .overview || compact ? 144 : 180)
-        chart.selected = { [weak self] date in self?.review(at: date) }
+        chart.selected = inspect
         if compact { return UI.card([header, UI.row([controls, UI.space()]), chart], gap: UI.Space.small) }
         return UI.card([header, chart], gap: UI.Space.small)
     }
@@ -544,7 +649,7 @@ private extension Section {
         case .overview:
             return "活跃占比为活跃时间占使用时间的比例。最近 60 秒内有操作的时间记为活跃。小图按各自峰值缩放，点按标题查看详情。读写量从第二次连续采样开始统计。"
         case .keyboard:
-            return "热图按美式物理键位展示，长按连发单独计数。仅累计次数，不保存输入文本或按键顺序。"
+            return "「全部来源」合并日记汇总和本机回放库。选择「全部」可从最早的按键或点击开始查看。选其他单台 Mac 时只看它的日记。\n\n日记不保留顺序，重叠次数只能估算。同一小时内，同一应用的同一键位或鼠标按钮取两边较大值。组合键和连发只来自日记。\n\n「回放记录」只看导入的 Key Diary 数据和手动录制的演示。回放库单独管理，可能包含敏感信息。"
         case .mouse:
             return "距离按主显示器的点距估算，包含触控板和惯性滚动。"
         case .apps:

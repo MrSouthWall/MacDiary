@@ -521,6 +521,7 @@ final class DiaryStore {
             rows.allSatisfy({ row in
                 !row.machine.isEmpty && archive.computers[row.machine] != nil && row.date.timeIntervalSince1970 >= 0
                     && row.date < Date().addingTimeInterval(86400)
+                    && (row.keyboardByApp?.values.allSatisfy { $0.isValid } ?? true)
                     && row.keys.values.allSatisfy { (0...1_000_000_000).contains($0) }
             })
         else { throw DiaryError("归档中的设备或时间无效。") }
@@ -662,12 +663,13 @@ extension DiaryStore {
         var stats: Values
         var drives: [String: Drive]
         var keys: [String: Int]
+        var keyboardByApp: [String: KeyboardSummary]?
         var rolledApps: [String: AppUsage]?
         var loadByForegroundApp: [String: Values]?
         var telemetry: Telemetry?
         var frame: Frame {
             Frame(
-                id: id, machine: machine, date: date, origin: origin, stats: stats, drives: drives, keys: keys,
+                id: id, machine: machine, date: date, origin: origin, stats: stats, drives: drives, keys: keys, keyboardByApp: keyboardByApp,
                 telemetry: telemetry, rolledApps: rolledApps, loadByForegroundApp: loadByForegroundApp)
         }
     }
@@ -937,5 +939,45 @@ extension DiaryStore {
         report.groups = report.total.groups
         if section == .overview { report.events = try events(range, machine: machine, limit: 4) }
         return report
+    }
+}
+
+extension DiaryStore {
+    // Only the keyboard page can opt into this projection. No replay event or
+    // derived count is inserted into the diary, its daily cache or an archive.
+    func keyboardReport(
+        _ range: DateInterval, machine: String?, local: String, source: KeyboardStatisticsSource,
+        history: KeyDiaryDatabase, hourly: Bool = false, calendar: Calendar = .current
+    ) throws -> Report {
+        let useHistory = source == .history || (source == .combined && (machine == nil || machine == local))
+        let replay = useHistory ? try history.statistics(in: range, calendar: calendar, cancelled: cancelled) : []
+        if source == .history { return Report(replay) }
+        if replay.isEmpty {
+            return try report(range, machine: machine, section: .keyboard, hourly: hourly, calendar: calendar)
+        }
+
+        var localHours = [Date: Frame]()
+        var rows = [Frame]()
+        try visit(range, machine: machine, useHours: true, samplesOnly: true, groupedHours: true) { sample in
+            guard sample.hasKeyboardActivity || sample.stats.n(.repeats) > 0 else { return }
+            var counts = Values()
+            for metric in [Metric.keys, .left, .right, .shortcuts, .repeats] { counts[metric] = sample.stats[metric] }
+            let input = Frame(machine: sample.machine, date: sample.date, stats: counts,
+                              keys: sample.keys, keyboardByApp: sample.keyboardByApp)
+            if sample.machine == local, let hour = calendar.dateInterval(of: .hour, for: sample.date)?.start {
+                localHours[hour, default: Frame(machine: local, date: hour)].merge(input)
+            } else {
+                rows.append(input)
+            }
+        }
+        for hour in replay {
+            if localHours[hour.date] != nil {
+                localHours[hour.date]?.includeReplayHour(hour)
+            } else {
+                rows.append(hour)
+            }
+        }
+        rows.append(contentsOf: localHours.values)
+        return Report(rows.sorted { $0.date < $1.date })
     }
 }

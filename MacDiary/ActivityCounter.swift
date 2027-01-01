@@ -1,7 +1,16 @@
 import AppKit
+import Carbon.HIToolbox
 
 extension Activity {
-    mutating func countKey(_ code: Int64, isRepeat: Bool, isShortcut: Bool) {
+    mutating func countKey(_ code: Int64, isRepeat: Bool, isShortcut: Bool, app: String? = nil) {
+        if let app {
+            if isRepeat {
+                keyboardByApp[app, default: KeyboardSummary()].repeats += 1
+            } else {
+                keyboardByApp[app, default: KeyboardSummary()].keys[String(code), default: 0] += 1
+                if isShortcut { keyboardByApp[app, default: KeyboardSummary()].shortcuts += 1 }
+            }
+        }
         if isRepeat {
             stats.add(.repeats)
             return
@@ -25,11 +34,16 @@ final class ActivityCounter {
     private var lastSample: TimeInterval?
     private var foreground: String?
     private var foregroundPID: pid_t?
+    private var foregroundBundle: String?
+    private var capsLock = false
+    var input: ((KeyboardInput, String?, String?) -> Void)?
+    var liveChanged: ((Bool) -> Void)?
     private var away = false
     private var metresPerPoint = 0.00026
     private var movement = 0.0
     private var scrolling = 0.0
     var keyboardAvailable: Bool { tap != nil }
+    var unsampledInput: Values { activity.stats }
     private var modifiers = Set<Int64>()
 
     func start(_ modules: Set<Section>) {
@@ -40,17 +54,22 @@ final class ActivityCounter {
         let front = modules.contains(.apps) ? NSWorkspace.shared.frontmostApplication : nil
         foreground = front?.localizedName
         foregroundPID = front?.processIdentifier
+        foregroundBundle = front?.bundleIdentifier
         activity = Activity()
         movement = 0
         scrolling = 0
-        if modules.contains(.keyboard) { startKeyboard() }
+        if modules.contains(.keyboard) {
+            capsLock = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+            startKeyboard()
+            liveChanged?(keyboardAvailable && !away)
+        }
         if modules.contains(.mouse) {
             let id = CGMainDisplayID()
             let width = CGDisplayScreenSize(id).width
             let points = CGDisplayBounds(id).width
             if width > 0, points > 0 { metresPerPoint = width / points / 1000 }
             let mask: NSEvent.EventTypeMask = [
-                .leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged,
+                .leftMouseDown, .rightMouseDown, .leftMouseUp, .rightMouseUp, .otherMouseDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged,
                 .otherMouseDragged, .scrollWheel,
             ]
             globalMouse = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] in self?.mouse($0) }
@@ -71,11 +90,19 @@ final class ActivityCounter {
         source = nil
         modifiers.removeAll()
         enabled.removeAll()
+        liveChanged?(false)
+    }
+    func retryKeyboard() {
+        guard enabled.contains(.keyboard), tap == nil else { return }
+        startKeyboard()
+        liveChanged?(keyboardAvailable && !away)
     }
     private func startKeyboard() {
         guard CGPreflightListenEventAccess() else { return }
         let mask =
-            (CGEventMask(1) << CGEventType.keyDown.rawValue) | (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
+            (CGEventMask(1) << CGEventType.keyDown.rawValue) | (CGEventMask(1) << CGEventType.keyUp.rawValue)
+            | (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
+            | (CGEventMask(1) << NSEvent.EventType.systemDefined.rawValue)
         guard
             let port = CGEvent.tapCreate(
                 tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
@@ -95,25 +122,71 @@ final class ActivityCounter {
     }
     private func key(_ type: CGEventType, _ event: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            modifiers.removeAll()
+            liveChanged?(false)
+            if let tap, CGPreflightListenEventAccess() {
+                CGEvent.tapEnable(tap: tap, enable: true)
+                liveChanged?(!away)
+            }
             return
         }
-        guard !away else { return }
-        let code = event.getIntegerValueField(.keyboardEventKeycode)
-        if type == .flagsChanged {
-            if modifiers.remove(code) != nil { return }
-            modifiers.insert(code)
-        } else if type != .keyDown {
-            return
+        guard !away, !IsSecureEventInputEnabled() else { return }
+        let caps = event.flags.contains(.maskAlphaShift)
+        let phase: KeyCodeResolver.KeyEventPhase
+        let code: UInt16
+        if type.rawValue == NSEvent.EventType.systemDefined.rawValue {
+            guard let native = NSEvent(cgEvent: event),
+                  let system = KeyCodeResolver.systemDefinedKeyEvent(for: native) else { return }
+            code = system.key.keyCode
+            phase = system.phase
+        } else {
+            let raw = event.getIntegerValueField(.keyboardEventKeycode)
+            guard let key = UInt16(exactly: raw) else { return }
+            code = key
+            switch type {
+            case .flagsChanged where key == 57:
+                guard capsLock != caps else { return }
+                phase = .down
+            case .flagsChanged:
+                if modifiers.remove(raw) != nil {
+                    phase = .up
+                } else {
+                    guard let flag = KeyCodeResolver.modifierFlag(for: key),
+                          NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue)).contains(flag) else { return }
+                    modifiers.insert(raw)
+                    phase = .down
+                }
+            case .keyUp: phase = .up
+            case .keyDown: phase = event.getIntegerValueField(.keyboardEventAutorepeat) == 0 ? .down : .repeated
+            default: return
+            }
         }
-        let repeated = type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-        let shortcut =
-            type == .keyDown && !event.flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
-        activity.countKey(code, isRepeat: repeated, isShortcut: shortcut)
+        capsLock = caps
+        input?(.key(code, phase, caps: caps), foreground, foregroundBundle)
+        guard phase.shouldRecord else { return }
+        let shortcut = type == .keyDown && !event.flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
+        activity.countKey(Int64(code), isRepeat: phase == .repeated, isShortcut: shortcut, app: foreground)
     }
     private func mouse(_ event: NSEvent) {
         guard !away else { return }
+        if keyboardAvailable {
+            let button: MouseButton?
+            switch event.type {
+            case .leftMouseDown, .leftMouseUp: button = .left
+            case .rightMouseDown, .rightMouseUp: button = .right
+            default: button = nil
+            }
+            if let button {
+                let down = event.type == .leftMouseDown || event.type == .rightMouseDown
+                if let foreground, down {
+                    if button == .left { activity.keyboardByApp[foreground, default: KeyboardSummary()].left += 1 }
+                    else { activity.keyboardByApp[foreground, default: KeyboardSummary()].right += 1 }
+                }
+                input?(.mouse(button, down: down), foreground, foregroundBundle)
+            }
+        }
         switch event.type {
+        case .leftMouseUp, .rightMouseUp: return
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             activity.stats.add(.clicks)
             activity.stats.add(event.type == .leftMouseDown ? .left : (event.type == .rightMouseDown ? .right : .other))
@@ -148,6 +221,7 @@ final class ActivityCounter {
     enum Change { case launched, activated, terminated }
     func observe(_ app: NSRunningApplication?, change: Change) {
         guard enabled.contains(.apps), let app, let name = app.localizedName else { return }
+        if change == .activated { foregroundBundle = app.bundleIdentifier }
         observe(name, pid: app.processIdentifier, change: change, regular: app.activationPolicy == .regular)
     }
     func observe(_ name: String, pid: pid_t, change: Change, regular: Bool, at date: Date = Date()) {
@@ -163,6 +237,7 @@ final class ActivityCounter {
                 accountTime()
                 foreground = nil
                 foregroundPID = nil
+                foregroundBundle = nil
             }
             guard regular else { return }
             title = "应用退出"
@@ -180,8 +255,10 @@ final class ActivityCounter {
     }
     func setAway(_ value: Bool) {
         accountTime()
+        guard away != value else { return }
         away = value
         modifiers.removeAll()
+        liveChanged?(keyboardAvailable && !value)
     }
     func take() -> Activity {
         accountTime()

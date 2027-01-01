@@ -13,9 +13,47 @@ final class Recorder {
     var changed: (() -> Void)?
     var awayChanged: ((Bool) -> Void)?
     var keyboardAvailable: Bool { counter.keyboardAvailable }
+    var unsampledInput: Values { counter.unsampledInput }
     var folder: URL { defaults.url(forKey: "storage") ?? DiaryStore.defaultFolder }
 
     private let counter = ActivityCounter()
+    private(set) var keyboardWorkspace: KeyboardWorkspace?
+    @MainActor var keyboard: KeyboardWorkspace {
+        if let keyboardWorkspace { return keyboardWorkspace }
+        let workspace = KeyboardWorkspace(defaults: defaults, testing: testMode)
+        workspace.store.setLiveAvailable(keyboardAvailable && !paused && !locked && !sleeping)
+        workspace.requestAccess = { [weak self] in self?.enableKeyboard() }
+        keyboardWorkspace = workspace
+        return workspace
+    }
+    @MainActor func toggleKeyboard() {
+        if preferences.enabled.contains(.keyboard) {
+            var prefs = preferences
+            prefs.enabled.remove(.keyboard)
+            update(prefs)
+        } else {
+            enableKeyboard()
+        }
+    }
+
+    @MainActor private func enableKeyboard() {
+        guard !testMode else { return }
+        if !CGPreflightListenEventAccess(), !CGRequestListenEventAccess(),
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+            NSWorkspace.shared.open(url)
+        }
+        var prefs = preferences
+        if prefs.enabled.insert(.keyboard).inserted { update(prefs) }
+        if paused { return }
+        counter.retryKeyboard()
+        changed?()
+    }
+    func retryKeyboard() {
+        if !paused, preferences.enabled.contains(.keyboard), !keyboardAvailable, CGPreflightListenEventAccess() {
+            counter.retryKeyboard()
+            changed?()
+        }
+    }
     private let connections = DeviceWatch()
     private let queue = DispatchQueue(label: "MacDiary.recorder", qos: .utility)
     private let probes = DispatchQueue(label: "MacDiary.probes", qos: .utility)
@@ -47,6 +85,7 @@ final class Recorder {
     private var alerts = Alerts()
     private var timer: Timer?
     private var observers = [NSObjectProtocol]()
+    private var lockObserver: NSObjectProtocol?
     private var sleeping = false
     private var locked = false
     private var screenAsleep = false
@@ -63,6 +102,23 @@ final class Recorder {
         self.testMode = testMode
         preferences = Preferences(defaults)
         machine = Preferences.identity(defaults)
+        counter.input = { [weak self] input, name, bundle in
+            guard let workspace = self?.keyboardWorkspace else { return }
+            // Let AppKit finish routing the original click and keep audio off the tap callback.
+            let at = Date()
+            DispatchQueue.main.async { [weak workspace] in
+                workspace?.receive(input, app: name, bundleID: bundle, at: at)
+            }
+        }
+        counter.liveChanged = { [weak self] available in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if available && self.defaults.bool(forKey: KeySoundPreferences.isEnabledStorageKey) {
+                    _ = self.keyboard
+                }
+                self.keyboardWorkspace?.store.setLiveAvailable(available)
+            }
+        }
     }
 
     func start(beforeSampling: (() -> Void)? = nil) {
@@ -208,6 +264,12 @@ final class Recorder {
         observe(NSWorkspace.screensDidWakeNotification) { [weak self] _ in self?.screen(false) }
         observe(NSWorkspace.sessionDidResignActiveNotification) { [weak self] _ in self?.screen(true, session: true) }
         observe(NSWorkspace.sessionDidBecomeActiveNotification) { [weak self] _ in self?.screen(false, session: true) }
+        // Locking can precede display sleep. End the session without resuming on unlock.
+        lockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.keyboardWorkspace?.store.stopRecording() }
+        }
         observe(NSWorkspace.willPowerOffNotification) { [weak self] _ in self?.event("系统即将注销或关机") }
         observe(NSWorkspace.willUnmountNotification) { [weak self] _ in self?.connections.markUnmount() }
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
@@ -516,8 +578,10 @@ final class Recorder {
         }
     }
     func finish() {
+        MainActor.assumeIsolated { keyboardWorkspace?.finish() }
         timer?.invalidate()
         for token in observers { NSWorkspace.shared.notificationCenter.removeObserver(token) }
+        if let lockObserver { DistributedNotificationCenter.default().removeObserver(lockObserver) }
         if !paused && !testMode { sample(force: true) }
         counter.stop()
         connections.stop()

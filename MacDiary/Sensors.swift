@@ -285,6 +285,7 @@ struct Activity {
     var transitions: [(Date, DiaryEvent)] = []
     var stats = Values()
     var keys: [String: Int] = [:]
+    var keyboardByApp = [String: KeyboardSummary]()
     var apps: [String: Values] = [:]
     var running: [Int32: String] = [:]
 }
@@ -362,6 +363,7 @@ final class Sensors {
         let enabled = prefs.enabled
         var frame = Frame(machine: machine, date: date)
         frame.keys = activity.keys
+        frame.keyboardByApp = activity.keyboardByApp.isEmpty ? nil : activity.keyboardByApp
         frame.stats = activity.stats
         var extra = Telemetry()
         let now = MDReadSystem(enabled.contains(.performance), enabled.contains(.memory))

@@ -103,7 +103,7 @@ extension Dashboard {
                                UI.label("每 \(sampling.sampleTime) 记录一次系统与应用资源", .secondary), UI.space()]))
 
         var modules = [UI.title("统计模块", symbol: "switch.2",
-            help: "关闭模块后保留已有记录。应用日记会记录应用名和进程名。与事件日记同时开启时，记录前台切换、应用启动退出和可访问的崩溃报告时间。键盘日记仅统计键位次数，不保存输入内容和顺序。")]
+            help: "关闭模块后保留已有记录。应用日记会记录应用名和进程名。与事件日记同时开启时，记录前台切换、应用启动退出和可访问的崩溃报告时间。键盘日记平时仅汇总次数，开启应用日记后可按应用筛选。手动录制的演示与导入的按键顺序在键盘日记的「数据」中单独管理。")]
         let checks = Section.modules.map { section in
             Toggle(section.title, prefs.enabled.contains(section)) { [weak self] on in
                 guard let self else { return }
@@ -119,7 +119,7 @@ extension Dashboard {
         modules.append(UI.divider())
         let keyboardState =
             prefs.enabled.contains(.keyboard) && !recorder.keyboardAvailable && !recorder.paused
-            ? "授权后请重开键盘日记" : "不保存输入内容和顺序"
+            ? "授权后请返回键盘日记" : "日常统计不保存按键顺序"
         let access = ActionButton("输入监控设置…") {
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
                 NSWorkspace.shared.open(url)
@@ -245,6 +245,8 @@ extension Dashboard {
                     help: "详细采样保留 30 天，之后按小时汇总。事件保留原始时间。更改位置会复制数据库，旧文件保留。",
                     trailing: UI.row([history, archive])),
                 UI.row([path, change]),
+                UI.row([UI.label("键盘回放库单独管理，导出、迁移或清除日记均不影响它。", .secondary),
+                        UI.space(), jump("键盘日记", .keyboard)]),
             ]))
         let status = UI.column([])
         samplingStatus = status
@@ -373,7 +375,7 @@ extension Dashboard {
         panel.messageText = "清除 \(target) 的所选记录？"
         panel.informativeText =
             Fmt.date(range.start, "yyyy-MM-dd") + " 至 " + Fmt.date(range.end.addingTimeInterval(-1), "yyyy-MM-dd")
-            + " 的所有模块及事件将从当前数据库永久移除。"
+            + " 的汇总、采样和事件将从当前数据库永久移除。键盘回放记录与备份会保留。"
         panel.addButton(withTitle: "取消")
         panel.addButton(withTitle: "清除").hasDestructiveAction = true
         panel.beginSheetModal(for: window) { [weak self] response in

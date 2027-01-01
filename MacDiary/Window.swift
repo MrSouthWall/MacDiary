@@ -72,7 +72,10 @@ final class MainWindow: NSWindowController, NSToolbarDelegate, NSWindowDelegate 
     func windowWillClose(_ notification: Notification) {
         dashboard.suspend()
     }
-    func windowWillMiniaturize(_ notification: Notification) { dashboard.player?.pause() }
+    func windowWillMiniaturize(_ notification: Notification) {
+        dashboard.player?.pause()
+        if dashboard.section == .keyboard { dashboard.recorder.keyboard.suspend() }
+    }
     func windowDidDeminiaturize(_ notification: Notification) { dashboard.update() }
     func navigate(_ section: Section) {
         sidebar.select(section)
@@ -90,7 +93,9 @@ final class MainWindow: NSWindowController, NSToolbarDelegate, NSWindowDelegate 
         dates.selectedSegment = min(period.rawValue, 5)
         let order = toolbarDefaultItemIdentifiers(toolbar)
         for id in [rangeID, refreshID, exportID] {
-            let visible = dashboard.showsReport && (id != rangeID || dashboard.section != .year)
+            let summary = dashboard.section != .keyboard
+                || (dashboard.recorder.keyboard.showsSummary && dashboard.recorder.keyboard.source != .history)
+            let visible = dashboard.showsReport && (id == rangeID ? dashboard.section != .year : summary)
             let position = toolbar.items.firstIndex { $0.itemIdentifier == id }
             if !visible, let position {
                 toolbar.removeItem(at: position)

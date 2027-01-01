@@ -379,6 +379,7 @@ struct Frame: Codable {
     var drives: [String: Drive] = [:]
     var apps: [String: AppUsage] = [:]
     var keys: [String: Int] = [:]
+    var keyboardByApp: [String: KeyboardSummary]?
     var event: DiaryEvent?
     var telemetry: Telemetry?
     // Resolve concurrent helper processes before combining samples over time.
@@ -443,6 +444,10 @@ struct Frame: Codable {
             drives[id] = drive
         }
         for app in next.apps.values { include(app) }
+        if let breakdown = next.keyboardByApp {
+            if keyboardByApp == nil { keyboardByApp = [:] }
+            for (name, input) in breakdown { keyboardByApp?[name, default: KeyboardSummary()].merge(input) }
+        }
         for (key, value) in next.keys { keys[key, default: 0] += value }
     }
     var groups: [String: AppUsage] {

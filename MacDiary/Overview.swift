@@ -152,7 +152,6 @@ extension Dashboard {
         let extra = report.total.telemetry
         let metrics: [Metric]
         switch section {
-        case .keyboard: metrics = [.keys, .shortcuts, .repeats]
         case .mouse: metrics = [.clicks, .movement, .scroll, .left, .right, .other]
         case .performance: metrics = [.cpu, .gpu, .cpuPeak, .temperature, .gpuTemperature, .thermal, .fan]
         case .memory: metrics = [.memory, .compressed, .swap, .swapIn, .swapOut, .pressure, .memoryPeak, .swapPeak]
@@ -168,29 +167,6 @@ extension Dashboard {
             return
         }
         switch section {
-        case .keyboard:
-            if detail == .keys {
-                let counts = report.total.keys.sorted { $0.value > $1.value }
-                let total = counts.reduce(0.0) { $0 + Double($1.value) }
-                guard total > 0 else {
-                    add(UI.empty("这段时间暂无键位记录", icon: "keyboard"))
-                    return
-                }
-                let rows = counts.map { code, count in
-                    let share = Double(count) * 100 / total
-                    return DiaryTable.Row(code, [code, "\(count)", Metric.cpu.format(share)], [Double(count), share])
-                }
-                add(UI.card([DiaryTable(["物理键码", "次数", "占比"], rows: rows, height: 480, barColumn: 1)]))
-                return
-            }
-            add(UI.grid([tile(.keys, "keyboard"), tile(.shortcuts, "command"), tile(.repeats, "repeat")], tinted: true))
-            var tools: [NSView] = [UI.heatScale()]
-            if !report.total.keys.isEmpty { tools.append(detailLink(.keys)) }
-            add(UI.card([
-                UI.title("键位热图", symbol: "keyboard", trailing: UI.row(tools, gap: UI.Space.section)),
-                KeyMap(report.total.keys),
-            ]))
-            add(chart("输入习惯", [.keys, .shortcuts], unitControl: true))
         case .mouse:
             add(UI.grid([
                 tile(.clicks, "computermouse"), tile(.movement, "arrow.up.left.and.arrow.down.right"), tile(.scroll, "scroll"),

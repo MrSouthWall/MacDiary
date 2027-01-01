@@ -152,6 +152,37 @@ final class PanelButton: NSButton {
         glyph = icon
     }
 
+    func layoutKeyboard(summary: NSTextField) {
+        let icon = UI.icon("keyboard", 18, color: .controlAccentColor)
+        let heading = UI.label(title, .emphasis)
+        let copy = UI.column([heading, summary], gap: 2)
+        for item in [icon, copy] {
+            item.translatesAutoresizingMaskIntoConstraints = false
+            item.setAccessibilityElement(false)
+            addSubview(item)
+        }
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            copy.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 9),
+            copy.centerYAnchor.constraint(equalTo: centerYAnchor),
+            copy.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+        ])
+        caption = heading
+        glyph = icon
+        setAccessibilityLabel(title)
+    }
+
+    func layoutSymbol(_ symbol: String, hint: String) {
+        image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
+        imagePosition = .imageOnly
+        imageScaling = .scaleProportionallyDown
+        contentTintColor = state == .on ? .controlAccentColor : .secondaryLabelColor
+        toolTip = hint
+        setAccessibilityLabel(hint)
+    }
+
     func setNotice(_ message: String?, hint: String) {
         title = message ?? ""
         caption?.stringValue = title
@@ -228,6 +259,18 @@ final class StatusPanel: NSViewController {
     }
     private(set) lazy var recording = PanelButton("") { [weak self] in self?.application?.recorder.togglePause() }
     private(set) lazy var sleep = PanelButton("") { [weak self] in self?.application?.toggleSleepPrevention() }
+    private var todayRequest: Recorder.ReadRequest?
+    private let keyboardSummary = UI.label("今日暂无记录", .axis)
+    private(set) lazy var keyboard = PanelButton("键盘日记") { [weak self] in self?.application?.openKeyboard() }
+    private weak var keyboardOptions: NSButton?
+    private(set) lazy var keyAudio = PanelButton("音效") { [weak self] in
+        guard let self, let recorder = self.application?.recorder else { return }
+        let key = KeySoundPreferences.isEnabledStorageKey
+        let enabled = !recorder.defaults.bool(forKey: key)
+        recorder.defaults.set(enabled, forKey: key)
+        if enabled { _ = recorder.keyboard } else { recorder.keyboardWorkspace?.store.stopPlaybackSounds() }
+        self.showAudio(enabled)
+    }
     private(set) var metrics: [StatusMetric: PanelButton] = [:]
     private(set) var icons: [StatusIcon: PanelButton] = [:]
 
@@ -304,8 +347,22 @@ final class StatusPanel: NSViewController {
         settings.layoutContent()
         quit.layoutContent()
         let footer = UI.row([settings.fixed(88, 34), UI.space(), quit.fixed(136, 34)])
+        keyboard.layoutKeyboard(summary: keyboardSummary)
+        let floating = PanelButton("悬浮") { [weak application] in application?.floatKeyboard() }
+        floating.layoutSymbol("rectangle.on.rectangle", hint: "打开悬浮键盘")
+        showAudio(application?.recorder.defaults.bool(forKey: KeySoundPreferences.isEnabledStorageKey) == true)
+        let more = PanelButton("更多") { [weak self] in self?.keyboardMenu() }
+        more.layoutSymbol("ellipsis", hint: "键盘记录、音色与数据编辑")
+        keyboardOptions = more
+        let actionSize: CGFloat = 31
+        let actionGap: CGFloat = 3
+        let keyInset: CGFloat = 4
+        let actions = [floating, keyAudio, more].map { $0.fixed(actionSize, actionSize) }
+        let titleWidth = bodyWidth - 2 * keyInset - CGFloat(actions.count) * (actionSize + actionGap)
+        let keys = UI.row([keyboard.fixed(titleWidth, 45)] + actions, gap: actionGap)
         let body = UI.column([
             PanelOutline(stats, inset: 12, radius: 16), controls,
+            PanelOutline(keys, inset: keyInset, radius: 15),
             picker("菜单栏显示", choices), picker("旋转图标", symbols), UI.divider(),
         ], gap: 12)
         let content = NSStackView(views: [
@@ -329,14 +386,92 @@ final class StatusPanel: NSViewController {
 
     override func viewDidAppear() {
         super.viewDidAppear()
+        if let recorder = application?.recorder { refreshKeys(recorder) }
         for button in icons.values { button.setPreviewVisible(true) }
     }
     override func viewDidDisappear() {
         super.viewDidDisappear()
+        todayRequest?.cancel()
+        todayRequest = nil
         for button in icons.values { button.setPreviewVisible(false) }
     }
 
+    private func keyboardMenu() {
+        guard let application, let button = keyboardOptions else { return }
+        let recorder = application.recorder
+        let menu = NSMenu()
+        let title = recorder.preferences.enabled.contains(.keyboard) ? "关闭键盘统计" : "开启键盘统计…"
+        menu.addItem(withTitle: title, action: #selector(toggleKeyboard), keyEquivalent: "").target = self
+        let voices = NSMenu()
+        let style = recorder.defaults.string(forKey: KeySoundPreferences.styleStorageKey)
+            ?? KeySoundPreferences.defaultStyle.rawValue
+        for option in KeySoundStyle.allCases {
+            if option == .pianoImprovisation { voices.addItem(.separator()) }
+            let item = voices.addItem(withTitle: option.title, action: #selector(changeVoice(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = option.rawValue
+            item.state = option.rawValue == style ? .on : .off
+        }
+        menu.addItem(withTitle: "按键音色", action: nil, keyEquivalent: "").submenu = voices
+        menu.addItem(withTitle: "编辑回放记录…", action: #selector(editKeyboard), keyEquivalent: "").target = self
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.maxY), in: button)
+    }
+
+    @objc private func toggleKeyboard() { application?.recorder.toggleKeyboard() }
+    @objc private func changeVoice(_ item: NSMenuItem) {
+        guard let raw = item.representedObject as? String else { return }
+        application?.recorder.defaults.set(raw, forKey: KeySoundPreferences.styleStorageKey)
+    }
+    @objc private func editKeyboard() {
+        guard let application else { return }
+        application.openKeyboard()
+        application.recorder.keyboard.showEditor()
+    }
+
+    private func showAudio(_ enabled: Bool) {
+        keyAudio.select(enabled)
+        keyAudio.layoutSymbol(enabled ? "speaker.wave.2.fill" : "speaker.slash",
+                              hint: enabled ? "关闭按键音效" : "开启按键音效")
+    }
+
+    func showKeyboardTotals(keys: Double?, clicks: Double?) {
+        func summary(compact: Bool) -> String {
+            func number(_ value: Double) -> String {
+                if compact, value >= 100_000_000 { return Fmt.number(value / 100_000_000) + "亿" }
+                if compact, value >= 10_000 { return Fmt.number(value / 10_000) + "万" }
+                return Fmt.number(value)
+            }
+            let parts = [keys.map { "按键 " + number($0) }, clicks.map { "点击 " + number($0) }].compactMap { $0 }
+            return parts.isEmpty ? "今日暂无记录" : "今日" + parts.joined(separator: " · ")
+        }
+        let exact = summary(compact: false)
+        let width = (exact as NSString).size(withAttributes: [.font: UI.Style.axis.font]).width
+        keyboardSummary.stringValue = width > 158 ? summary(compact: true) : exact
+        keyboard.toolTip = "打开键盘日记\n" + exact
+        keyboard.setAccessibilityHelp(exact)
+    }
+
+    private func refreshKeys(_ recorder: Recorder) {
+        todayRequest?.cancel()
+        let machine = recorder.machine
+        todayRequest = recorder.read({ store in
+            try store.report(Period.today.interval(), machine: machine, section: .keyboard).total.stats
+        }) { [weak self, weak recorder] result in
+            guard let self, let recorder else { return }
+            let totals = try? result.get()
+            func value(_ metric: Metric) -> Double? {
+                let count = totals?[metric]
+                let value = (count ?? 0) + recorder.unsampledInput.n(metric)
+                return count == nil && value == 0 ? nil : value
+            }
+            self.showKeyboardTotals(keys: value(.keys), clicks: value(.clicks))
+            self.todayRequest = nil
+        }
+    }
+
     func update(_ recorder: Recorder, preventingSleep: Bool) {
+        showAudio(recorder.defaults.bool(forKey: KeySoundPreferences.isEnabledStorageKey))
+        if view.window?.isVisible == true { refreshKeys(recorder) }
         let prefs = recorder.preferences
         if recorder.paused {
             recording.showStatus("已暂停", symbol: "pause.fill", color: .systemOrange,

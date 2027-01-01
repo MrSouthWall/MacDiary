@@ -182,6 +182,11 @@ struct Checks {
         var data = (0..<90).map { i -> Frame in
             var frame = sample(cal.startOfDay(for: now).addingTimeInterval(3600 + Double(i) * 60), n: i)
             frame.keys = ["0": Int(frame.stats.n(.keys)) - 9, "49": 5, "1": 3, "55": 1]
+            frame.stats[.shortcuts] = 1
+            frame.stats[.repeats] = Double(i % 4)
+            frame.stats[.left] = Double(i % 9)
+            frame.stats[.right] = Double(i % 3)
+            frame.keyboardByApp = ["Notes": KeyboardSummary(keys: ["1": 3], left: i % 9, right: i % 3)]
             let load = (1 + sin(Double(i) * 0.16)) / 2
             let cpu = 5 + load * 30 + Double((i * 23) % 17)
             frame.stats[.cpu] = cpu
@@ -299,10 +304,30 @@ struct Checks {
             precondition(panel.notice.frame.minX > panel.open.frame.maxX)
         }
         print("PASS  fixed panel size and control positions with and without alerts")
+        let keyboardFrame = panel.keyboard.convert(panel.keyboard.bounds, to: panel.view)
+        panel.showKeyboardTotals(keys: 1_234_567, clicks: 789_123)
+        panel.view.layoutSubtreeIfNeeded()
+        precondition(panel.view.fittingSize == size, "Panel size changed from \(size) to \(panel.view.fittingSize)")
+        let updatedFrame = panel.keyboard.convert(panel.keyboard.bounds, to: panel.view)
+        precondition(updatedFrame == keyboardFrame, "Entry moved from \(keyboardFrame) to \(updatedFrame)")
+        precondition(panel.keyboard.toolTip?.contains(Fmt.number(1_234_567)) == true)
+        precondition(panel.keyboard.title == "键盘日记" && panel.keyAudio.imagePosition == .imageOnly)
+        panel.keyAudio.performClick(nil)
+        precondition(panel.keyAudio.state == .on && prefs.bool(forKey: KeySoundPreferences.isEnabledStorageKey))
+        panel.keyAudio.performClick(nil)
+        precondition(panel.keyAudio.state == .off)
+        panel.showKeyboardTotals(keys: 3_570, clicks: 1_071)
         for mode in [NSAppearance.Name.aqua, .darkAqua] {
             panel.view.appearance = NSAppearance(named: mode)
+            let backdrop = NSBox()
+            backdrop.boxType = .custom
+            backdrop.borderWidth = 0
+            backdrop.fillColor = .windowBackgroundColor
+            backdrop.frame = panel.view.bounds
+            panel.view.addSubview(backdrop, positioned: .below, relativeTo: nil)
             pump()
             try Writer.png(panel.view).write(to: out.appendingPathComponent("status-\(mode.rawValue).png"))
+            backdrop.removeFromSuperview()
         }
         let commands = descendants(PanelButton.self, in: panel.view).filter {
             ["MacDiary", "设置…", "退出 MacDiary"].contains($0.title)
@@ -517,7 +542,150 @@ struct Checks {
                 waitForPage("时间回溯") { dashboard.select(.yesterday) }
                 precondition(!player.isPlaying && dashboard.player == nil && contains(dashboard.page, title: "暂无采样"))
                 waitForPage("时间回溯") { dashboard.select(.today) }
-            case .keyboard: try checkDetail(.keys)
+            case .keyboard:
+                try checkDetail(.keys)
+                let keyboard = recorder.keyboard
+                let store = keyboard.store
+                keyboard.chooseOriginal(locations: keyDiaryLocations)
+                pump(0.5)
+                guard let sheet = window.attachedSheet else { preconditionFailure("Missing Key Diary sources") }
+                try Writer.png(sheet.contentView!).write(to: out.appendingPathComponent("keyboard-import.png"))
+                window.endSheet(sheet)
+                pump(0.25)
+                let blocked = KeyDiarySource.Location(title: keyDiaryLocations[0].title, folder: temp.appendingPathComponent("bad-key-diary"))
+                keyboard.chooseOriginal(locations: [blocked, keyDiaryLocations[1]])
+                pump(0.5)
+                guard let limited = window.attachedSheet else { preconditionFailure("Missing unavailable source") }
+                try Writer.png(limited.contentView!).write(to: out.appendingPathComponent("keyboard-import-limited.png"))
+                window.endSheet(limited)
+                pump(0.25)
+                precondition(store.recordCount == 0 && !store.isDataTransferInProgress)
+                keyboard.selectApp("Notes")
+                precondition(keyboard.summary.keys == ["1": 270])
+                keyboard.selectApp(nil)
+                keyboard.changeMode(.live)
+                store.setLiveAvailable(true)
+                store.startRecording()
+                let time = cal.startOfDay(for: now).addingTimeInterval(18_000)
+                for (i, code) in [55, 0, 49, 48, 36, 1, 4, 5, 6, 20].enumerated() {
+                    store.receive(.key(UInt16(code), .down, caps: false), app: "Notes", bundleID: "com.example",
+                                  at: time.addingTimeInterval(Double(i) * 0.24))
+                    store.receive(.key(UInt16(code), .up, caps: false), app: "Notes", bundleID: nil)
+                }
+                store.stopRecording()
+                keyboard.receive(.key(55, .down, caps: false), app: "Notes", bundleID: nil, at: time)
+                keyboard.receive(.key(0, .down, caps: false), app: "Notes", bundleID: nil, at: time)
+                pump(0.24)
+                try snapshot("keyboard-live")
+                precondition(store.recordCount == 10 && store.activeLiveKeyCodes == [55, 0])
+                keyboard.showFloating()
+                pump()
+                if let view = keyboard.floating?.contentView {
+                    try Writer.png(view).write(to: out.appendingPathComponent("keyboard-floating.png"))
+                }
+                keyboard.floating?.orderOut(nil)
+                store.setLiveAvailable(false)
+                keyboard.showEditor()
+                let editor = keyboard.editor!
+                editor.setContentSize(.init(width: 850, height: 480))
+                pump(0.24)
+                try Writer.png(editor.contentView!).write(to: out.appendingPathComponent("keyboard-editor.png"))
+                editor.close()
+                keyboard.changeMode(.playback)
+                waitForPage("键盘日记") { dashboard.select(.yesterday) }
+                precondition(store.filteredRecordCount == 0 && dashboard.report.rows.isEmpty)
+                waitForPage("键盘日记") { dashboard.select(.today) }
+                precondition(store.filteredRecordCount == 10)
+                store.setPlaybackRange(startFraction: 0.1, endFraction: 0.9)
+                pump()
+                precondition(store.playbackRecordCount == 8)
+                try snapshot("keyboard-playback")
+                keyboard.changeMode(.cinema)
+                keyboard.video.loadVideo(from: URL(fileURLWithPath: fm.currentDirectoryPath)
+                    .appendingPathComponent("MacDiary/Keyboard/Aurora.mp4"))
+                pump(0.65)
+                try snapshot("keyboard-cinema")
+                keyboard.showPreview()
+                pump()
+                precondition(keyboard.preview?.isVisible == true)
+                keyboard.video.pause()
+                keyboard.video.seek(to: 0.4)
+                pump()
+                precondition(abs(keyboard.video.progress - 0.4) < 0.05)
+                keyboard.changeMode(.statistics)
+                precondition(!keyboard.video.isPlaying && keyboard.preview?.isVisible == false)
+                prefs.set(true, forKey: "keyboard.mouse")
+                prefs.set("alphabetical", forKey: "keyboard.layout")
+                window.setContentSize(.init(width: 866, height: 585))
+                window.appearance = NSAppearance(named: .darkAqua)
+                waitForPage("键盘日记") { keyboard.setSource(.history) }
+                pump(0.24)
+                try snapshot("keyboard-compact")
+                keyboard.changeMode(.cinema)
+                pump(0.24)
+                try snapshot("cinema-compact")
+                window.setContentSize(.init(width: 1160, height: 812))
+                window.appearance = NSAppearance(named: .aqua)
+                prefs.removeObject(forKey: "keyboard.mouse")
+                prefs.removeObject(forKey: "keyboard.layout")
+                keyboard.changeMode(.statistics)
+                waitForPage("键盘日记") { keyboard.setSource(.combined) }
+                precondition(keyboard.showsSummary && !dashboard.report.rows.isEmpty && button("键位明细") != nil)
+                // Insert an older local history than any native sample. Block the
+                // read queue beyond the loading indicator's threshold and make
+                // sure the same keyboard stays mounted during and after refresh.
+                let earliest = cal.date(byAdding: .year, value: -1, to: firstDay)!
+                let original = keyboard.pane!
+                let oldCounts = keyboard.summary
+                try store.database.insertInputs(keyPresses: [
+                    KeyPressRecord(timestamp: earliest, keyCode: 12, key: "Q", applicationName: "Archive", bundleIdentifier: nil)
+                ], mouseClicks: [
+                    MouseClickRecord(timestamp: earliest, button: .right, applicationName: "Archive", bundleIdentifier: nil)
+                ])
+                let barrier = DispatchSemaphore(value: 0)
+                _ = recorder.read({ _ in _ = barrier.wait(timeout: .now() + 4) }) { _ in }
+                waitForPage("键盘日记") {
+                    dashboard.select(.all)
+                    pump(0.5)
+                    precondition(keyboard.loadingStatistics && original.window === window && keyboard.pane === original)
+                    precondition(keyboard.summary == oldCounts)
+                    barrier.signal()
+                }
+                precondition(!keyboard.loadingStatistics && keyboard.pane === original && original.window === window)
+                precondition(dashboard.report.rows.first?.date == earliest && keyboard.summary.keys["12"] == 1)
+                precondition(contains(dashboard.stack.arrangedSubviews[0], title: Fmt.date(earliest, "yyyy 年 M 月 d 日")))
+                try snapshot("keyboard-all")
+                let heading = dashboard.stack.arrangedSubviews.first
+                for _ in 0..<12 { dashboard.update() }
+                pump(0.1)
+                precondition(dashboard.stack.arrangedSubviews.first === heading && keyboard.pane === original)
+                dashboard.scroll.contentView.scroll(to: NSPoint(x: 0, y: 120))
+                let position = dashboard.scroll.contentView.bounds.origin
+                for _ in 0..<6 {
+                    waitForPage("键盘日记") { dashboard.reload() }
+                    precondition(keyboard.pane === original && original.window === window && dashboard.scroll.contentView.bounds.origin == position)
+                }
+                keyboard.selectApp("Archive")
+                precondition(keyboard.summary == KeyboardSummary(keys: ["12": 1], right: 1))
+                keyboard.selectApp(nil)
+                waitForPage("键盘日记") { keyboard.setSource(.diary) }
+                precondition(dashboard.report.rows.first?.date == firstDay && keyboard.summary.keys["12"] == nil)
+                waitForPage("键盘日记") { keyboard.setSource(.history) }
+                precondition(keyboard.summary.keys.values.reduce(0, +) == 11)
+                let trend = descendants(Trend.self, in: dashboard.page).first!
+                waitForPage("键盘日记") { trend.selected?(earliest) }
+                precondition(dashboard.period == .custom && keyboard.summary.keys == ["12": 1])
+                waitForPage("键盘日记") {
+                    dashboard.select(.all)
+                    keyboard.setSource(.combined)
+                    keyboard.setSource(.history)
+                }
+                precondition(keyboard.summary.keys.values.reduce(0, +) == 11)
+                waitForPage("键盘日记") { keyboard.setSource(.combined) }
+                waitForPage("键盘日记") { dashboard.select(.today) }
+                precondition(keyboard.pane === original && keyboard.summary == oldCounts)
+                print("PASS  keyboard all-time header / delayed read / repeated refresh / attached keyboard / scroll position")
+                print("PASS  keyboard modes / app filter / playback / floating window / compact cinema")
             case .memory: try checkDetail(.swap)
             case .performance: try checkDetail(.sensors)
             case .battery: try checkDetail(.charging)
@@ -1090,7 +1258,13 @@ struct Checks {
             try telemetry()
             return
         }
+        if CommandLine.arguments.contains("--keyboard-load") {
+            try keyboardLoad()
+            return
+        }
         try core()
+        try keyboardChecks()
+        if CommandLine.arguments.contains("--keyboard-media") { try keyboardMedia() }
         try storageChecks()
         try coverage()
         try reportChecks()

@@ -1,0 +1,259 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "extended-srgb:1.00000,1.00000,1.00000,1.00000",
+      "extended-srgb:0.95294,0.96471,0.98431,1.00000"
+    ],
+    "orientation": {
+      "start": {
+        "x": 0.5,
+        "y": 0.22
+      },
+      "stop": {
+        "x": 0.5,
+        "y": 0.94
+      }
+    }
+  },
+  "groups": [
+    {
+      "name": "Activity",
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "Signal.svg",
+          "name": "Signal",
+          "opacity": 1,
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:1.00000,1.00000,1.00000,1.00000",
+                  "extended-srgb:0.90196,0.99216,1.00000,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.5,
+                    "y": 0.29
+                  },
+                  "stop": {
+                    "x": 0.5,
+                    "y": 0.98
+                  }
+                }
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:1.00000,1.00000,1.00000,1.00000",
+                  "extended-srgb:0.70980,0.98039,1.00000,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.5,
+                    "y": 0
+                  },
+                  "stop": {
+                    "x": 0.5,
+                    "y": 1
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.6
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.18
+      },
+      "blur-material": 0.5,
+      "specular": true
+    },
+    {
+      "name": "Monitor",
+      "layers": [
+        {
+          "glass": false,
+          "image-name": "Grid.svg",
+          "name": "Grid",
+          "opacity": 0.22,
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:1.00000,1.00000,1.00000,1.00000",
+                  "extended-srgb:0.60784,0.91765,1.00000,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.5,
+                    "y": 0.15
+                  },
+                  "stop": {
+                    "x": 0.5,
+                    "y": 1
+                  }
+                }
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "solid": "extended-srgb:0.77647,0.94510,1.00000,1.00000"
+              }
+            }
+          ]
+        },
+        {
+          "glass": true,
+          "image-name": "Edge.svg",
+          "name": "Edge",
+          "fill": {
+            "linear-gradient": [
+              "extended-srgb:0.01176,0.66275,1.00000,1.00000",
+              "extended-srgb:0.02353,0.14510,0.86275,1.00000"
+            ],
+            "orientation": {
+              "start": {
+                "x": 0.12,
+                "y": 0.07
+              },
+              "stop": {
+                "x": 0.61,
+                "y": 1
+              }
+            }
+          },
+          "opacity": 0.45
+        },
+        {
+          "glass": true,
+          "image-name": "Display.svg",
+          "name": "Display",
+          "opacity": 1,
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.00000,0.80784,1.00000,1.00000",
+                  "extended-srgb:0.02353,0.13725,0.90980,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.18,
+                    "y": 0.06
+                  },
+                  "stop": {
+                    "x": 0.69,
+                    "y": 0.94
+                  }
+                }
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.00000,0.67059,1.00000,1.00000",
+                  "extended-srgb:0.03529,0.10196,0.68627,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.13,
+                    "y": 0.03
+                  },
+                  "stop": {
+                    "x": 0.65,
+                    "y": 0.97
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.48
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.16
+      },
+      "blur-material": 0.5,
+      "specular": true
+    },
+    {
+      "name": "Foot",
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "Stand.svg",
+          "name": "Stand",
+          "opacity": 1,
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.00000,0.23529,0.80784,1.00000",
+                  "extended-srgb:0.32549,0.72941,1.00000,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.4,
+                    "y": 0.27
+                  },
+                  "stop": {
+                    "x": 0.56,
+                    "y": 0.97
+                  }
+                }
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.02353,0.23137,0.69020,1.00000",
+                  "extended-srgb:0.32157,0.79216,1.00000,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.5,
+                    "y": 0.3
+                  },
+                  "stop": {
+                    "x": 0.5,
+                    "y": 0.95
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.33
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.25
+      },
+      "blur-material": 0.5,
+      "specular": true
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

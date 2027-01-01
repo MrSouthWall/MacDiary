@@ -176,7 +176,8 @@ final class Trend: NSView {
 
 final class KeyMap: NSView {
     private let counts: [String: Int]
-    private let rows: [[(Int, String, CGFloat)]] = [
+    static let labels = Dictionary(uniqueKeysWithValues: rows.flatMap { $0 }.map { (UInt16($0.0), $0.1) })
+    private static let rows: [[(Int, String, CGFloat)]] = [
         [
             (53, "esc", 1.3), (122, "F1", 1), (120, "F2", 1), (99, "F3", 1), (118, "F4", 1), (96, "F5", 1),
             (97, "F6", 1), (98, "F7", 1), (100, "F8", 1), (101, "F9", 1), (109, "F10", 1), (103, "F11", 1),
@@ -211,7 +212,7 @@ final class KeyMap: NSView {
     required init?(coder: NSCoder) { fatalError() }
     override func draw(_ dirtyRect: NSRect) {
         let peak = log1p(Double(max(1, counts.values.max() ?? 1)))
-        for (i, row) in rows.enumerated() {
+        for (i, row) in Self.rows.enumerated() {
             let unit = bounds.width / row.reduce(0) { $0 + $1.2 }
             var x = 0.0
             for (code, title, length) in row {
