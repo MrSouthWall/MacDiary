@@ -74,6 +74,8 @@ private enum KeyboardMetrics {
     static let functionCornerLabelFontSize: CGFloat = 12
     static let numberRowNumberFontSize: CGFloat = 18
     static let numberRowSymbolFontSize: CGFloat = 13
+    static let countFontSize: CGFloat = 8
+    static let compactCountFontSize: CGFloat = 6.5
     static let capsIndicatorDiameter: CGFloat = 5
     static let capsIndicatorInset: CGFloat = 9
     static let capsLabelBottomInset: CGFloat = 9
@@ -149,9 +151,11 @@ private struct KeyboardHeatmap {
             middle = Color(hue: hue, saturation: saturation * 0.62, brightness: 0.58)
             peak = Color(hue: hue, saturation: saturation * 0.44, brightness: 0.96)
         } else {
-            base = Color(white: 1)
-            middle = Color(hue: hue, saturation: saturation * 0.35, brightness: 0.78 + 0.21 * saturation)
-            peak = Color(hue: hue, saturation: saturation * 0.72, brightness: 0.48 + 0.24 * saturation)
+            // A small hue shift distinguishes the peak. Neutral accents use brightness alone.
+            let peakHue = (hue + 0.025).truncatingRemainder(dividingBy: 1)
+            base = .white
+            middle = Color(hue: hue, saturation: saturation * 0.38, brightness: 0.78 + 0.22 * saturation)
+            peak = Color(hue: peakHue, saturation: saturation * 0.74, brightness: 0.48 + 0.30 * saturation)
         }
     }
 
@@ -184,11 +188,10 @@ private struct KeyboardHeatmap {
             endPoint: .bottom
         )
         // Counts share the key legend's ink, with more contrast on mid-tone keys.
-        let darkInk = luminance >= 0.18
-        let ink: Color = darkInk ? .black : .white
-        let countOpacity = darkInk
-            ? max(0.56, 1 - 1.4 * (luminance - 0.18))
-            : 0.48 + 0.52 * luminance / 0.18
+        let blackContrast = (luminance + 0.05) / 0.05
+        let whiteContrast = 1.05 / (luminance + 0.05)
+        let ink: Color = blackContrast > whiteContrast ? .black : .white
+        let countOpacity = max(0.56, sqrt(4.5 / max(blackContrast, whiteContrast)))
         return Keycap(
             fill: fill,
             foreground: ink.opacity(max(0.86, countOpacity)),
@@ -670,10 +673,13 @@ private struct KeyFace: View {
             }
 
             if let heat, count > 0 {
+                let size = isCompact ? KeyboardMetrics.compactCountFontSize : KeyboardMetrics.countFontSize
                 Text(compactCount)
-                    .font(.system(size: (isCompact ? 6.5 : 8) * renderScale).monospacedDigit())
+                    .font(.system(size: size * renderScale).monospacedDigit())
                     .foregroundStyle(heat.countColor)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .frame(maxWidth: 20 * renderScale, alignment: key.countCorner.alignment)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: key.countCorner.alignment)
                     .padding(.horizontal, (isCompact ? 3 : 5) * renderScale)
                     .padding(.vertical, (isCompact ? 2 : 3.5) * renderScale)
@@ -886,6 +892,8 @@ private struct KeyFace: View {
     }
 
     private var compactCount: String {
+        if count >= 10_000_000 { return "\(count / 1_000_000)M" }
+        if count >= 1_000_000 { return String(format: "%.1fM", Double(count) / 1_000_000) }
         if count >= 10_000 { return "\(count / 1_000)k" }
         if count >= 1_000 { return String(format: "%.1fk", Double(count) / 1_000) }
         return "\(count)"
