@@ -716,6 +716,7 @@ struct Checks {
                     $0.animation(forKey: "spin") != nil
                 }!
                 let iconView = statusButton.subviews.compactMap { $0 as? StatusIconView }.first!
+                let fixed = iconView.layer!.sublayers!.first { $0 !== rotor && $0.mask != nil }!
                 let oldSpeed = rotor.speed
                 for cpu: Double in [100, 35, 99, 0, 100] {
                     let before = rotor.convertTime(CACurrentMediaTime(), from: nil)
@@ -740,16 +741,21 @@ struct Checks {
                     precondition(Preferences(prefs).statusIcon == icon && recorder.preferences.statusMetric == .network)
                     let newMask = rotor.mask?.contents as AnyObject?
                     precondition(newMask != nil && newMask !== oldMask)
+                    precondition(fixed.position == rotor.position && fixed.bounds == rotor.bounds)
+                    precondition((fixed.animationKeys() ?? []).isEmpty && CATransform3DIsIdentity(fixed.transform))
+                    checkCenteredMask(fixed.mask!.contents as! CGImage)
+                    if icon == .gear { checkCenteredMask(rotor.mask!.contents as! CGImage) }
                     precondition(rotor.animation(forKey: "spin") != nil && statusButton.image === previousImage)
                 }
                 let oldAppearance = statusButton.appearance
                 for (mode, color) in [(NSAppearance.Name.aqua, NSColor.black), (.darkAqua, .white)] {
                     statusButton.appearance = NSAppearance(named: mode)
                     pump()
-                    precondition(rotor.backgroundColor == color.cgColor && statusButton.contentTintColor == nil)
+                    precondition(fixed.backgroundColor == color.cgColor && rotor.backgroundColor == color.cgColor)
+                    precondition(statusButton.contentTintColor == nil)
                 }
                 statusButton.appearance = oldAppearance
-                print("PASS  status icon switching / monochrome appearance / continuous rotation")
+                print("PASS  status icon switching / centered stationary masks / monochrome appearance / continuous rotation")
                 func metricPicker() -> Choice {
                     descendants(Choice.self, in: dashboard.page).first { $0.accessibilityLabel() == "菜单栏显示" }!
                 }
@@ -1096,6 +1102,29 @@ struct Checks {
         window.close()
         delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
         print("PASS  menu bar / scrolling sidebar / all pages / secondary navigation / missing data / filters / adaptive cards / replay / immersion / PNG / close / reopen")
+    }
+
+    // Check the pixels as well as the layer anchor. An off-centre drawing
+    // wobbles even when its layer is rotating around the correct point.
+    private static func checkCenteredMask(_ image: CGImage) {
+        let n = image.width
+        precondition(n == image.height)
+        let c = CGContext(data: nil, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n,
+                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+        let rect = CGRect(x: 0, y: 0, width: n, height: n)
+        c.setFillColor(gray: 1, alpha: 1)
+        c.fill(rect)
+        c.draw(image, in: rect)
+        let pixels = c.data!.assumingMemoryBound(to: UInt8.self)
+        var mass = 0.0, x = 0.0, y = 0.0
+        for i in 0..<(n * n) {
+            let weight = Double(255 - pixels[i])
+            mass += weight
+            x += weight * (Double(i % n) + 0.5)
+            y += weight * (Double(i / n) + 0.5)
+        }
+        let center = Double(n) / 2
+        precondition(mass > 0 && hypot(x / mass - center, y / mass - center) < 0.05)
     }
 
     @MainActor static func live() throws {

@@ -612,7 +612,7 @@ enum SamplingLevel: String, CaseIterable {
 }
 
 enum StatusIcon: String, CaseIterable {
-    case gear = "gearshape.fill"
+    case gear = "gearshape.fill" // Keep the stored preference from earlier versions.
     case vinyl, radar, yinYang, orbit
 
     var title: String {

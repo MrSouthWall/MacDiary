@@ -57,6 +57,7 @@ extension StatusIcon {
 final class StatusIconView: NSView {
     // AppKit positions the view's backing layer by its corner. Own the rotating
     // layer so its anchor stays at the centre even when the menu bar relayouts.
+    private let fixed = CALayer()
     private let rotor = CALayer()
     var tint: NSColor? {
         didSet { if tint != oldValue { needsDisplay = true } }
@@ -67,21 +68,27 @@ final class StatusIconView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         setAccessibilityElement(false)
         wantsLayer = true
-        let mask = CALayer()
-        mask.contentsGravity = .resizeAspect
-        mask.frame = bounds
-        rotor.frame = bounds
-        rotor.mask = mask
-        layer?.addSublayer(rotor)
+        layer?.allowsGroupOpacity = true
+        for part in [rotor, fixed] {
+            part.frame = bounds
+            let mask = CALayer()
+            mask.frame = part.bounds
+            mask.minificationFilter = .trilinear
+            part.mask = mask
+            layer?.addSublayer(part)
+        }
     }
     required init?(coder: NSCoder) { fatalError() }
 
     func show(_ icon: StatusIcon) {
-        // Swap just the mask so the current angle and sampling interval are preserved.
-        let symbol = icon.image(size: 60)
+        // Swap both masks together without restarting the rotation.
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        rotor.mask?.contents = symbol.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        func mask(_ part: StatusIcon.Part) -> CGImage? {
+            icon.image(size: 60, part: part).cgImage(forProposedRect: nil, context: nil, hints: nil)
+        }
+        fixed.mask?.contents = mask(.fixed)
+        rotor.mask?.contents = mask(.rotating)
         CATransaction.commit()
     }
 
@@ -94,7 +101,12 @@ final class StatusIconView: NSView {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        rotor.backgroundColor = (tint ?? (dark ? NSColor.white : .black)).cgColor
+        // Apply translucent panel tints once, including where the two parts overlap.
+        let ink = (tint ?? (dark ? NSColor.white : .black)).cgColor
+        layer?.opacity = Float(ink.alpha)
+        let color = ink.alpha < 1 ? ink.copy(alpha: 1) : ink
+        fixed.backgroundColor = color
+        rotor.backgroundColor = color
         CATransaction.commit()
     }
 
