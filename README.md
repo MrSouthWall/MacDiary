@@ -13,7 +13,7 @@
 <p align="center">在菜单栏里，给你的 Mac 记一份日记。</p>
 
 <p align="center">
-  <a href="https://github.com/MrSouthWall/MacDiary/releases/download/v1.2.3/MacDiary-1.2.3-Universal.dmg"><strong>下载 MacDiary 1.2.3（DMG）</strong></a>　·
+  <a href="https://github.com/MrSouthWall/MacDiary/releases/download/v1.2.4/MacDiary-1.2.4-Universal.dmg"><strong>下载 MacDiary 1.2.4（DMG）</strong></a>　·
   <a href="https://github.com/MrSouthWall/MacDiary/releases">所有版本</a>　·
   <a href="docs/Guide.md">使用指南</a>
 </p>
@@ -30,7 +30,7 @@ Mac日记把应用使用时间和系统资源变化放在同一条时间线上�
 
 关掉窗口后，MacDiary 会留在菜单栏继续记录。默认的卫星沿轨道转动，整机 CPU 使用率越高，转速越快。在「设置 → 菜单栏图标」里也可以换成齿轮、黑胶唱片、雷达扫描或太极。所有图标都用黑白显示。
 
-图标右侧默认显示上传 ↑ 和下载 ↓ 速度。点按图标或读数打开操作面板，可以查看 CPU、内存、网速和磁盘读写，暂停记录或阻止电脑休眠。将指针移到图标上可预览旋转效果，点按即可换用。在「菜单栏显示」中可切换到 CPU 使用率、已用内存、启动盘可用空间，或仅显示图标。每次只显示一项，重启后保留选择。
+图标右侧默认显示上传 ↑ 和下载 ↓ 速度。点按图标或读数打开操作面板，可以查看 CPU、内存、网速和磁盘读写，暂停记录或开启「阻止休眠」，让屏幕保持常亮，防止闲置时自动锁屏。将指针移到图标上可预览旋转效果，点按即可换用。在「菜单栏显示」中可切换到 CPU 使用率、已用内存、启动盘可用空间，或仅显示图标。每次只显示一项，重启后保留选择。
 
 ## 从一条记录开始
 

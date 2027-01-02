@@ -485,10 +485,10 @@ final class StatusPanel: NSViewController {
         }
         if preventingSleep {
             sleep.showStatus("已阻止休眠", symbol: "sun.max.fill", color: .systemBlue,
-                             active: true, hint: "恢复自动休眠")
+                             active: true, hint: "屏幕保持常亮，点按恢复系统的自动息屏、锁屏和休眠设置")
         } else {
             sleep.showStatus("可自动休眠", symbol: "moon.zzz.fill", color: .secondaryLabelColor,
-                             active: false, hint: "阻止电脑因闲置而休眠，屏幕仍可正常熄灭")
+                             active: false, hint: "保持屏幕常亮，防止 Mac 因闲置而自动息屏、锁屏或休眠")
         }
         updateNotice(warning: recorder.warning?.title, failure: recorder.failure)
         for (metric, button) in metrics {

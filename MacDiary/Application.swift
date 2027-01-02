@@ -21,7 +21,7 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private(set) var panel: StatusPanel?
     private let popover = NSPopover()
     private var outsideClickMonitors: [Any] = []
-    private var sleepActivity: NSObjectProtocol?
+    private var sleepActivity: SleepPrevention?
     init(recorder: Recorder = Recorder()) { self.recorder = recorder }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -47,7 +47,10 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         setSleepPrevention(recorder.defaults.bool(forKey: "preventIdleSleep"))
         installMenu()
         meter?.onReading = { [weak self] reading in self?.panel?.display(reading) }
-        recorder.awayChanged = { [weak self] away in self?.meter?.setAway(away) }
+        recorder.awayChanged = { [weak self] away in
+            self?.meter?.setAway(away)
+            self?.sleepActivity?.setAway(away)
+        }
         recorder.changed = { [weak self] in self?.changed() }
         changed()
     }
@@ -167,11 +170,9 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     private func setSleepPrevention(_ enabled: Bool) {
         if enabled && sleepActivity == nil {
-            sleepActivity = ProcessInfo.processInfo.beginActivity(
-                options: .idleSystemSleepDisabled, reason: "MacDiary · 阻止电脑休眠")
-        } else if !enabled, let sleepActivity {
-            ProcessInfo.processInfo.endActivity(sleepActivity)
-            self.sleepActivity = nil
+            sleepActivity = SleepPrevention()
+        } else if !enabled {
+            sleepActivity = nil
         }
         updatePanel()
     }

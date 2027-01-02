@@ -1,4 +1,5 @@
 import AppKit
+import IOKit.pwr_mgt
 import QuartzCore
 
 @main
@@ -1168,6 +1169,20 @@ struct Checks {
         precondition(mass > 0 && hypot(x / mass - center, y / mass - center) < 0.05)
     }
 
+    // Read only this process's assertions. Other apps can keep the same Mac awake.
+    private static func checkSleepAssertions(enabled: Bool, away: Bool = false) {
+        var info: Unmanaged<CFDictionary>?
+        let result = IOPMCopyAssertionsByProcess(&info)
+        precondition(result == kIOReturnSuccess)
+        let map = info?.takeRetainedValue() as? [Int: [[String: Any]]]
+        let assertions = map?[Int(getpid())] ?? []
+        let types = assertions.compactMap { $0[kIOPMAssertionTypeKey] as? String }
+        for type in [kIOPMAssertPreventUserIdleSystemSleep, kIOPMAssertPreventUserIdleDisplaySleep, "UserIsActive"] {
+            let expected = enabled && (!away || type == kIOPMAssertPreventUserIdleSystemSleep)
+            precondition(types.filter { $0 == type }.count == (expected ? 1 : 0), "Unexpected assertions: \(types)")
+        }
+    }
+
     @MainActor static func live() throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
@@ -1223,11 +1238,15 @@ struct Checks {
         let sleepLayout = statusTextLayout(sleepItem)
         precondition(panel.recording.title == "记录中" && panel.recording.state == .on)
         precondition(sleepItem.isEnabled && sleepItem.state == .off && sleepItem.title == "可自动休眠")
+        precondition(sleepItem.toolTip?.contains("锁屏") == true)
+        checkSleepAssertions(enabled: false)
         sleepItem.performClick(nil)
         precondition(sleepItem.state == .on && sleepItem.title == "已阻止休眠" && !recorder.paused)
+        checkSleepAssertions(enabled: true)
         precondition(statusTextLayout(sleepItem) == sleepLayout)
         sleepItem.performClick(nil)
         precondition(sleepItem.state == .off)
+        checkSleepAssertions(enabled: false)
         for icon in StatusIcon.allCases {
             panel.icons[icon]!.performClick(nil)
             precondition(panel.icons[icon]?.state == .on && Preferences(prefs).statusIcon == icon)
@@ -1266,16 +1285,18 @@ struct Checks {
         if CommandLine.arguments.contains("--inspect") { pump(85) }
         // Local notifications exercise the real observers without changing system power or login state.
         let center = NSWorkspace.shared.notificationCenter
+        sleepItem.performClick(nil)
         for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification,
                      NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             center.post(name: name, object: nil)
             let active = name == NSWorkspace.sessionDidBecomeActiveNotification
             precondition((rotor?.animation(forKey: "spin") != nil) == active)
+            checkSleepAssertions(enabled: true, away: !active)
         }
-        sleepItem.performClick(nil)
         panel.recording.performClick(nil)
         pump(0.5)
         precondition(sleepItem.state == .on)
+        checkSleepAssertions(enabled: true)
         precondition(recorder.paused && rotor?.animation(forKey: "spin") == nil)
         precondition(button.toolTip?.contains("已暂停记录") == true && panel.recording.state == .off && panel.recording.title == "已暂停")
         precondition(statusTextLayout(panel.recording) == recordingLayout && statusTextLayout(sleepItem) == sleepLayout)
@@ -1288,8 +1309,10 @@ struct Checks {
         precondition(button.toolTip?.contains("下载 ") == true && button.toolTip?.contains("上传 —") == false)
         shell.close()
         precondition(sleepItem.state == .on)
+        checkSleepAssertions(enabled: true)
         delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
         precondition(sleepItem.state == .off)
+        checkSleepAssertions(enabled: false)
         for enabled in [true, false] {
             let next = Application(recorder: Recorder(defaults: UserDefaults(suiteName: domain)!, testMode: true))
             next.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
@@ -1299,11 +1322,13 @@ struct Checks {
             let restored = next.panel!.sleep
             precondition(restored.state == (enabled ? .on : .off))
             precondition(restored.title == (enabled ? "已阻止休眠" : "可自动休眠"))
+            checkSleepAssertions(enabled: enabled)
             if enabled { restored.performClick(nil) }
             precondition(restored.state == .off)
+            checkSleepAssertions(enabled: false)
             next.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
         }
-        print("PASS  idle sleep prevention / toggle / pause / window close / termination / relaunch on and off")
+        print("PASS  system, display and user activity assertions / toggle / away / pause / close / quit / relaunch")
         precondition(rotor?.animation(forKey: "spin") == nil)
         let frames = try db.load(Period.today.interval())
         precondition(frames.count > 2 && frames.allSatisfy { $0.keys.isEmpty && $0.stats[.clicks] == nil })
